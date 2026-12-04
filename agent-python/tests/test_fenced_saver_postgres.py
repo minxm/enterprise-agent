@@ -2,6 +2,7 @@ import threading
 from pathlib import Path
 from uuid import uuid4
 
+from integration_env import load_integration_env
 import pytest
 from psycopg import Connection, OperationalError
 from psycopg.errors import NotNullViolation
@@ -9,7 +10,8 @@ from psycopg_pool import ConnectionPool
 from app.core.config import Settings
 from app.persistence.checkpoint import CheckpointResources
 from app.persistence.fence_context import fence_scope, tenant_scope
-from app.persistence.fenced_saver import FencedPostgresSaver, FencingViolation
+from app.persistence.db_budget import open_request_budget
+from app.persistence.fenced_saver import CheckpointWriteStopped, FencedPostgresSaver, FencingViolation
 from app.persistence.migrate import apply_migrations
 from app.persistence.postgres import build_conninfo, reject_superuser, tenant_transaction
 from app.persistence.thread_fence import FenceContextError, FenceValidationError, ThreadFenceStore
@@ -90,8 +92,17 @@ def test_checkpoint_sql_failure_rolls_back_the_same_transaction(fenced_db):
     assert caught.value.sqlstate == "23502"
     assert _counts(fenced_db, thread_id) == (0, 0, 0)
 
+    # Day101 起，同一执行（同一 fence）里一次写入失败后，后续写入被拒绝，
+    # 避免在一个已经出错的 Run 里继续写出半截状态。数据库里仍然什么都没有。
     checkpoint, versions = _checkpoint("cp-after-rollback", {"payload": {"n": 2}})
     with fence_scope(tenant, thread_id, 1):
+        with pytest.raises(CheckpointWriteStopped):
+            saver.put(_config(thread_id), checkpoint, {"source": "loop", "step": 2}, versions)
+    assert _counts(fenced_db, thread_id) == (0, 0, 0)
+
+    # 新的执行会拿到新的 fence，同一个 saver 可以正常写入，事务回滚没有留下脏数据。
+    assert store.next_fence(tenant, thread_id) == 2
+    with fence_scope(tenant, thread_id, 2):
         saver.put(_config(thread_id), checkpoint, {"source": "loop", "step": 2}, versions)
     with tenant_scope(tenant):
         loaded = saver.get_tuple(_config(thread_id))
@@ -114,13 +125,15 @@ def test_two_savers_accept_only_the_current_fence(fenced_db):
         checkpoint, versions = _checkpoint(checkpoint_id, {"answer": label})
         try:
             barrier.wait(5)
-            with fence_scope(tenant, thread_id, fence):
-                saver.put(
-                    _config(thread_id),
-                    checkpoint,
-                    {"source": "loop", "step": fence},
-                    versions,
-                )
+            # 新线程不继承 autouse 夹具打开的预算，和生产里每个工作线程各自取预算一致。
+            with open_request_budget(f"two-savers-{label}", budget_ms=10_000, statement_cap_ms=10_000):
+                with fence_scope(tenant, thread_id, fence):
+                    saver.put(
+                        _config(thread_id),
+                        checkpoint,
+                        {"source": "loop", "step": fence},
+                        versions,
+                    )
         except FencingViolation:
             denied.append(label)
         except BaseException as exc:
@@ -363,14 +376,14 @@ def _connect(env: dict[str, str], user: str, password: str) -> Connection:
 
 
 def _root_env() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[2] / ".env"
-    if not path.is_file():
-        return {}
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
-    return values
+    return load_integration_env()
+
+
+@pytest.fixture(autouse=True)
+def _database_budget():
+    # Day102 起，检查点读写必须在请求预算内进行，缺预算会失败关闭。
+    # 这里和生产入口一样先打开预算，再走真实 PostgreSQL，不放宽 FencedPostgresSaver 的要求。
+    from app.persistence.db_budget import open_request_budget
+
+    with open_request_budget("integration-checkpoint", budget_ms=10_000, statement_cap_ms=10_000):
+        yield

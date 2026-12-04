@@ -294,6 +294,7 @@ def test_checkpoint_resources_install_the_fenced_saver(monkeypatch):
             return {"rolsuper": False}
 
     monkeypatch.setattr("app.persistence.checkpoint.ConnectionPool", Pool)
+    monkeypatch.setattr("app.persistence.checkpoint.read_session_budget", lambda _connection: (10_000, 3_000, 10_000))
     resources = CheckpointResources("host=127.0.0.1 dbname=enterprise user=agent_app password=secret", "secret")
     resources.open()
     try:

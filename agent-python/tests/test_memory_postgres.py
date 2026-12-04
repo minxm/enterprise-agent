@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from integration_env import load_integration_env
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ from psycopg.errors import CheckViolation, InsufficientPrivilege
 from psycopg_pool import ConnectionPool
 
 from app.api.routes.internal_memory import router as internal_memory_router
+from app.clients.java_backend.client import JavaBackendError
 from app.core.config import Settings, settings
 from app.core.errors import install_exception_handlers
 from app.memory.context import MemoryAccessContext
@@ -18,6 +20,7 @@ from app.memory.errors import MemoryForbidden, MemoryNotFound, MemoryValidationE
 from app.memory.service import MemoryRecord, MemoryService
 from app.persistence.migrate import apply_migrations
 from app.persistence.postgres import build_conninfo, memory_transaction
+from tests.memory_grants import MemoryGrantBook, UnavailableMemoryGrants
 
 
 def test_user_memory_can_be_created_listed_updated_and_read(memory_db):
@@ -461,17 +464,18 @@ def test_migration_is_recorded_once_and_leaves_existing_tables(memory_db):
 def test_internal_http_keeps_user_memories_private(memory_db, monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", "day39-route-token")
     tenant_id, owner_id, admin_id = uuid4(), uuid4(), uuid4()
+    book = MemoryGrantBook()
     app = FastAPI()
     install_exception_handlers(app)
     app.include_router(internal_memory_router, prefix="/internal/v1")
     app.state.memory = MemoryService(memory_db.pool)
-    headers = {"X-Agent-Token": "day39-route-token"}
+    app.state.memory_grants = book
     try:
         with TestClient(app) as client:
             created = client.post(
                 "/internal/v1/memories",
-                headers=headers,
-                json=_http_body(tenant_id, owner_id, scope="user", content="只属于本人"),
+                headers=_ticket(book, tenant_id, owner_id, "memory_create_user", scope="user"),
+                json=_http_body(scope="user", content="只属于本人"),
             )
             assert created.status_code == 200, created.text
             memory_id = created.json()["id"]
@@ -480,34 +484,48 @@ def test_internal_http_keeps_user_memories_private(memory_db, monkeypatch):
 
             hidden = client.get(
                 f"/internal/v1/memories/{memory_id}",
-                headers=headers,
-                params=_http_params(tenant_id, admin_id, read=True, write=True),
+                headers=_ticket(
+                    book, tenant_id, admin_id, "memory_get", memory_id=UUID(memory_id), read=True, write=True
+                ),
             )
             assert hidden.status_code == 404
             assert "只属于本人" not in hidden.text
 
             denied = client.post(
                 "/internal/v1/memories",
-                headers=headers,
-                json=_http_body(tenant_id, admin_id, scope="tenant", content="不能写"),
+                headers=_ticket(
+                    book, tenant_id, admin_id, "memory_create_tenant", scope="tenant", write=False
+                ),
+                json=_http_body(scope="tenant", content="不能写"),
             )
             assert denied.status_code == 403
             assert "不能写" not in denied.text
 
+            forged = client.post(
+                "/internal/v1/memories",
+                headers=_ticket(book, tenant_id, owner_id, "memory_create_user", scope="user"),
+                json={
+                    **_http_body(scope="user", content="伪造身份"),
+                    "tenant_id": str(uuid4()),
+                    "actor_id": str(admin_id),
+                    "allow_tenant_write": True,
+                },
+            )
+            assert forged.status_code == 422
+
             shared = client.post(
                 "/internal/v1/memories",
-                headers=headers,
-                json=_http_body(
-                    tenant_id, admin_id, scope="tenant", content="租户口径", write=True
+                headers=_ticket(
+                    book, tenant_id, admin_id, "memory_create_tenant", scope="tenant", write=True
                 ),
+                json=_http_body(scope="tenant", content="租户口径"),
             )
             assert shared.status_code == 200, shared.text
             shared_id = shared.json()["id"]
 
             admin_list = client.get(
                 "/internal/v1/memories",
-                headers=headers,
-                params=_http_params(tenant_id, admin_id, read=True, write=True),
+                headers=_ticket(book, tenant_id, admin_id, "memory_list_visible", read=True),
             )
             assert admin_list.status_code == 200
             admin_ids = [item["id"] for item in admin_list.json()["items"]]
@@ -516,8 +534,8 @@ def test_internal_http_keeps_user_memories_private(memory_db, monkeypatch):
 
             owner_list = client.get(
                 "/internal/v1/memories",
-                headers=headers,
-                params=_http_params(tenant_id, owner_id, write=True),
+                headers=_ticket(book, tenant_id, owner_id, "memory_list_user", scope="user"),
+                params={"scope": "user"},
             )
             assert owner_list.status_code == 200
             assert shared_id not in [item["id"] for item in owner_list.json()["items"]]
@@ -525,16 +543,25 @@ def test_internal_http_keeps_user_memories_private(memory_db, monkeypatch):
 
             owner_get = client.get(
                 f"/internal/v1/memories/{shared_id}",
-                headers=headers,
-                params=_http_params(tenant_id, owner_id, write=True),
+                headers=_ticket(
+                    book, tenant_id, owner_id, "memory_get", memory_id=UUID(shared_id), write=True
+                ),
             )
             assert owner_get.status_code == 404
             assert "租户口径" not in owner_get.text
 
             blocked = client.put(
                 f"/internal/v1/memories/{shared_id}",
-                headers=headers,
-                json=_http_change(tenant_id, admin_id, content="未授权修改", read=True),
+                headers=_ticket(
+                    book,
+                    tenant_id,
+                    admin_id,
+                    "memory_update",
+                    memory_id=UUID(shared_id),
+                    expected_version=1,
+                    read=True,
+                ),
+                json=_http_change(content="未授权修改"),
             )
             assert blocked.status_code == 403
             assert "未授权修改" not in blocked.text
@@ -542,23 +569,47 @@ def test_internal_http_keeps_user_memories_private(memory_db, monkeypatch):
 
             changed = client.put(
                 f"/internal/v1/memories/{shared_id}",
-                headers=headers,
-                json=_http_change(tenant_id, admin_id, content="已修改", write=True),
+                headers=_ticket(
+                    book,
+                    tenant_id,
+                    admin_id,
+                    "memory_update",
+                    memory_id=UUID(shared_id),
+                    expected_version=1,
+                    write=True,
+                ),
+                json=_http_change(content="已修改"),
             )
             assert changed.status_code == 200
             assert changed.json()["version"] == 2
             conflict = client.put(
                 f"/internal/v1/memories/{shared_id}",
-                headers=headers,
-                json=_http_change(tenant_id, admin_id, content="再次修改", write=True),
+                headers=_ticket(
+                    book,
+                    tenant_id,
+                    admin_id,
+                    "memory_update",
+                    memory_id=UUID(shared_id),
+                    expected_version=1,
+                    write=True,
+                ),
+                json=_http_change(content="再次修改"),
             )
             assert conflict.status_code == 409
             assert "已修改" not in conflict.text
 
             archived = client.post(
                 f"/internal/v1/memories/{shared_id}/archive",
-                headers=headers,
-                json=_http_version(tenant_id, admin_id, version=2, write=True),
+                headers=_ticket(
+                    book,
+                    tenant_id,
+                    admin_id,
+                    "memory_archive",
+                    memory_id=UUID(shared_id),
+                    expected_version=2,
+                    write=True,
+                ),
+                json=_http_version(version=2),
             )
             assert archived.status_code == 200
             assert archived.json()["status"] == "archived"
@@ -567,8 +618,15 @@ def test_internal_http_keeps_user_memories_private(memory_db, monkeypatch):
             removed = client.request(
                 "DELETE",
                 f"/internal/v1/memories/{memory_id}",
-                headers=headers,
-                json=_http_version(tenant_id, owner_id, version=1),
+                headers=_ticket(
+                    book,
+                    tenant_id,
+                    owner_id,
+                    "memory_delete",
+                    memory_id=UUID(memory_id),
+                    expected_version=1,
+                ),
+                json=_http_version(version=1),
             )
             assert removed.status_code == 200
             assert removed.json()["content"] == ""
@@ -593,50 +651,103 @@ def test_internal_http_keeps_user_memories_private(memory_db, monkeypatch):
             _context(tenant_id, admin_id, allow_tenant_write=True),
             UUID(shared_id),
         ) == ["create", "update", "archive"]
+        owner_audit = _audit_actor(memory_db, tenant_id, UUID(memory_id))
+        assert owner_audit == [owner_id, owner_id]
     finally:
         _purge(memory_db, tenant_id)
 
 
-def _http_body(tenant_id, actor_id, *, scope, content, read=False, write=False):
+def test_failed_redeem_does_not_write_memory_or_audit(memory_db, monkeypatch):
+    monkeypatch.setattr(settings, "agent_internal_token", "day39-route-token")
+    tenant_id = uuid4()
+    before_items, before_audit = _counts(memory_db)
+    app = FastAPI()
+    install_exception_handlers(app)
+    app.include_router(internal_memory_router, prefix="/internal/v1")
+    app.state.memory = MemoryService(memory_db.pool)
+    app.state.memory_grants = UnavailableMemoryGrants()
+    with TestClient(app) as client:
+        missing = client.post(
+            "/internal/v1/memories",
+            headers={"X-Agent-Token": "day39-route-token"},
+            json=_http_body(scope="user", content="没有票据"),
+        )
+        down = client.post(
+            "/internal/v1/memories",
+            headers={
+                "X-Agent-Token": "day39-route-token",
+                "X-Memory-Ticket": "c" * 32,
+            },
+            json=_http_body(scope="tenant", content="兑换失败"),
+        )
+        old_query = client.get(
+            "/internal/v1/memories",
+            headers={"X-Agent-Token": "day39-route-token"},
+            params={
+                "tenant_id": str(tenant_id),
+                "actor_id": str(uuid4()),
+                "allow_tenant_read": "true",
+                "allow_tenant_write": "true",
+            },
+        )
+    assert missing.status_code == 401
+    assert down.status_code == 503
+    assert old_query.status_code == 422
+    assert _counts(memory_db) == (before_items, before_audit)
+    assert JavaBackendError is not None
+
+
+def _ticket(book, tenant_id, actor_id, action, **fields):
     return {
-        "caller": _http_caller(tenant_id, actor_id, read=read, write=write),
+        "X-Agent-Token": "day39-route-token",
+        "X-Memory-Ticket": book.issue(
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+            action=action,
+            scope=fields.get("scope"),
+            allow_tenant_read=fields.get("read", False),
+            allow_tenant_write=fields.get("write", False),
+            memory_id=fields.get("memory_id"),
+            expected_version=fields.get("expected_version"),
+        ),
+    }
+
+
+def _http_body(*, scope, content):
+    return {
         "scope": scope,
         "memory_type": "preference",
         "content": content,
     }
 
 
-def _http_change(tenant_id, actor_id, *, content, read=False, write=False):
-    return {
-        "caller": _http_caller(tenant_id, actor_id, read=read, write=write),
-        "expected_version": 1,
-        "content": content,
-    }
+def _http_change(*, content):
+    return {"expected_version": 1, "content": content}
 
 
-def _http_version(tenant_id, actor_id, *, version, write=False):
-    return {
-        "caller": _http_caller(tenant_id, actor_id, write=write),
-        "expected_version": version,
-    }
+def _http_version(*, version):
+    return {"expected_version": version}
 
 
-def _http_caller(tenant_id, actor_id, *, read=False, write=False):
-    return {
-        "tenant_id": str(tenant_id),
-        "actor_id": str(actor_id),
-        "allow_tenant_read": read,
-        "allow_tenant_write": write,
-    }
+def _counts(memory_db) -> tuple[int, int]:
+    with _migrator(memory_db.env) as connection:
+        items = connection.execute("select count(*) from agent.memory_item").fetchone()[0]
+        audit = connection.execute("select count(*) from agent.memory_audit").fetchone()[0]
+    return items, audit
 
 
-def _http_params(tenant_id, actor_id, *, read=False, write=False):
-    return {
-        "tenant_id": str(tenant_id),
-        "actor_id": str(actor_id),
-        "allow_tenant_read": "true" if read else "false",
-        "allow_tenant_write": "true" if write else "false",
-    }
+def _audit_actor(memory_db, tenant_id, memory_id) -> list[UUID]:
+    with _migrator(memory_db.env) as connection:
+        rows = connection.execute(
+            """
+            select actor_id
+            from agent.memory_audit
+            where tenant_id = %s and memory_id = %s
+            order by created_at, action
+            """,
+            (tenant_id, memory_id),
+        ).fetchall()
+    return [row[0] for row in rows]
 
 
 @pytest.fixture(scope="module")
@@ -843,17 +954,7 @@ def _settings(env: dict[str, str]) -> Settings:
 
 
 def _root_env() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[2] / ".env"
-    if not path.is_file():
-        return {}
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+    return load_integration_env()
 
 
 def _migrator(env: dict[str, str]) -> Connection:

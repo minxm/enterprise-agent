@@ -84,7 +84,10 @@ class KeywordRetriever:
         if not terms:
             return []
         pairs = [term for term in terms if len(term) == 2]
-        with tenant_transaction(self._pool, str(tenant)) as connection:
+        with tenant_transaction(self._pool, str(tenant), phase="keyword_search") as connection:
+            from app.persistence.sql_budget import controlled_statement_sleep
+
+            controlled_statement_sleep(connection, "DAY101_RETRIEVAL_SLEEP_SECONDS")
             rows = connection.execute(
                 _SEARCH_SQL,
                 (list(terms), tenant, _MIN_MATCHES, document, document, pairs, pairs, limit),

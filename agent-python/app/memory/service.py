@@ -9,11 +9,14 @@ not write a checkpoint.
 from __future__ import annotations
 
 import hashlib
+import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID
 
+import psycopg
 from psycopg import Connection
 from psycopg.errors import CheckViolation
 from psycopg.types.json import Jsonb
@@ -21,13 +24,17 @@ from psycopg_pool import ConnectionPool
 
 from app.memory.context import MemoryAccessContext
 from app.memory.errors import (
+    MemoryAccessError,
     MemoryForbidden,
     MemoryNotFound,
     MemoryValidationError,
     MemoryVersionConflict,
 )
 from app.memory.sensitive import looks_sensitive
+from app.persistence.authorization_transaction import CONSUME_DENIAL_SQLSTATE
 from app.persistence.postgres import memory_transaction
+
+logger = logging.getLogger(__name__)
 
 _SOURCE = "user_explicit"
 _CONFIDENCE = Decimal("1.00")
@@ -95,8 +102,11 @@ class MemorySnippet:
 
 
 class MemoryService:
-    def __init__(self, pool: ConnectionPool) -> None:
+    def __init__(self, pool: ConnectionPool, *, authorization_mode: str = "legacy") -> None:
+        if authorization_mode not in {"legacy", "grant"}:
+            raise ValueError("必须明确配置 memory 授权模式")
         self._pool = pool
+        self._authorization_mode = authorization_mode
 
     def create(
         self,
@@ -119,7 +129,7 @@ class MemoryService:
         user_id = ctx.actor_id if scope == "user" else None
         digest = _digest(text)
         try:
-            with _transaction(self._pool, ctx) as connection:
+            with _transaction(self._pool, ctx, self._authorization_mode) as connection:
                 row = connection.execute(
                     f"""
                     insert into agent.memory_item (
@@ -198,7 +208,7 @@ class MemoryService:
             if status == "active" and not include_expired:
                 clauses.append("not (expires_at is not null and expires_at <= now())")
         parameters.append(_LIST_LIMIT)
-        with _transaction(self._pool, ctx) as connection:
+        with _transaction(self._pool, ctx, self._authorization_mode) as connection:
             rows = connection.execute(
                 f"""
                 select {_COLUMNS}
@@ -214,7 +224,7 @@ class MemoryService:
     def get(self, ctx: MemoryAccessContext, memory_id: UUID) -> MemoryRecord:
         _require_context(ctx)
         _require_id(memory_id)
-        with _transaction(self._pool, ctx) as connection:
+        with _transaction(self._pool, ctx, self._authorization_mode) as connection:
             return _visible(connection, memory_id)
 
     def update(
@@ -233,7 +243,7 @@ class MemoryService:
         expires_at = _require_expiry(expires_at)
         digest = _digest(text)
         try:
-            with _transaction(self._pool, ctx) as connection:
+            with _transaction(self._pool, ctx, self._authorization_mode) as connection:
                 current = _visible(connection, memory_id)
                 _require_tenant_write(ctx, current.scope, "无权修改租户记忆")
                 if current.status not in _MUTABLE:
@@ -274,7 +284,7 @@ class MemoryService:
         _require_context(ctx)
         _require_id(memory_id)
         version = _require_version(expected_version)
-        with _transaction(self._pool, ctx) as connection:
+        with _transaction(self._pool, ctx, self._authorization_mode) as connection:
             current = _visible(connection, memory_id)
             _require_tenant_write(ctx, current.scope, "无权删除租户记忆")
             if current.status == "deleted":
@@ -319,7 +329,7 @@ class MemoryService:
         _require_context(ctx)
         _require_id(memory_id)
         version = _require_version(expected_version)
-        with _transaction(self._pool, ctx) as connection:
+        with _transaction(self._pool, ctx, self._authorization_mode) as connection:
             current = _visible(connection, memory_id)
             _require_tenant_write(ctx, current.scope, "无权归档租户记忆")
             if current.status != "active":
@@ -348,7 +358,7 @@ class MemoryService:
 
     def expire_due(self, ctx: MemoryAccessContext) -> int:
         _require_context(ctx)
-        with _transaction(self._pool, ctx) as connection:
+        with _transaction(self._pool, ctx, self._authorization_mode) as connection:
             rows = connection.execute(
                 """
                 update agent.memory_item
@@ -369,7 +379,7 @@ class MemoryService:
 
     def recall(self, ctx: MemoryAccessContext) -> tuple[MemorySnippet, ...]:
         _require_context(ctx)
-        with _transaction(self._pool, ctx) as connection:
+        with _transaction(self._pool, ctx, self._authorization_mode) as connection:
             users = _recall_scope(connection, "user", _RECALL_USER_LIMIT)
             tenants: list[tuple[object, ...]] = []
             if ctx.allow_tenant_read:
@@ -394,13 +404,68 @@ class MemoryService:
         return tuple(chosen)
 
 
-def _transaction(pool: ConnectionPool, ctx: MemoryAccessContext):
-    return memory_transaction(
+def _transaction(pool: ConnectionPool, ctx: MemoryAccessContext, authorization_mode: str = "legacy"):
+    return _authorized_transaction(pool, ctx, authorization_mode)
+
+
+@contextmanager
+def _authorized_transaction(pool: ConnectionPool, ctx: MemoryAccessContext, authorization_mode: str = "legacy"):
+    """Consume a bound grant before business SQL, in the same transaction.
+
+    A consume error leaves the connection fail-closed and leaves this block.
+    The caller does not continue on the GUC policies after that error.
+    grant mode rejects a context that has no grant material. legacy mode is
+    the explicit pre-migration path and still uses the transaction GUC.
+    """
+    if authorization_mode == "grant" and ctx.grant_id is None:
+        raise MemoryAccessError("授权材料不完整")
+    with memory_transaction(
         pool,
         tenant_id=str(ctx.tenant_id),
         actor_id=str(ctx.actor_id),
         allow_tenant_read=ctx.allow_tenant_read,
         allow_tenant_write=ctx.allow_tenant_write,
+    ) as connection:
+        _consume_grant(connection, ctx)
+        from app.persistence.sql_budget import controlled_statement_sleep
+
+        controlled_statement_sleep(connection, "DAY101_RECALL_SLEEP_SECONDS")
+        yield connection
+
+
+def _consume_grant(connection: Connection, ctx: MemoryAccessContext) -> None:
+    if ctx.grant_id is None:
+        return
+    if ctx.caller_proof is None:
+        raise MemoryAccessError("授权材料不完整")
+    try:
+        connection.execute("select auth.consume_grant(%s, %s)", (ctx.grant_id, ctx.caller_proof))
+    except psycopg.Error as exc:
+        if exc.sqlstate == CONSUME_DENIAL_SQLSTATE:
+            logger.warning("memory grant consume denied sqlstate=%s", CONSUME_DENIAL_SQLSTATE)
+            raise MemoryForbidden("授权已拒绝") from None
+        raise
+    row = connection.execute(
+        """
+        select tenant_id, actor_id, action, scope, allow_tenant_read, allow_tenant_write,
+               memory_id, expected_version
+        from auth.current_context()
+        """
+    ).fetchone()
+    if row is None or not _same_context(ctx, row):
+        raise MemoryAccessError("授权上下文与票据不一致")
+
+
+def _same_context(ctx: MemoryAccessContext, row: tuple[object, ...]) -> bool:
+    return (
+        row[0] == ctx.tenant_id
+        and row[1] == ctx.actor_id
+        and row[2] == ctx.action
+        and row[3] == ctx.scope
+        and         row[4] == ctx.allow_tenant_read
+        and row[5] == ctx.allow_tenant_write
+        and row[6] == ctx.memory_id
+        and row[7] == ctx.expected_version
     )
 
 

@@ -5,12 +5,15 @@ import com.example.enterprise.file.FileViews.FilePage;
 import com.example.enterprise.file.FileViews.FileView;
 import com.example.enterprise.file.FileViews.PendingDownload;
 import com.example.enterprise.file.StoredFileRepository.StoredFileRow;
+import com.example.enterprise.identity.IdentityService;
 import com.example.enterprise.identity.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -32,11 +35,17 @@ public class StoredFileService {
     private final StoredFileRepository repository;
     private final ObjectStorage storage;
     private final StorageProperties properties;
+    private final IdentityService identity;
 
-    public StoredFileService(StoredFileRepository repository, @Lazy ObjectStorage storage, StorageProperties properties) {
+    public StoredFileService(
+            StoredFileRepository repository,
+            @Lazy ObjectStorage storage,
+            StorageProperties properties,
+            IdentityService identity) {
         this.repository = repository;
         this.storage = storage;
         this.properties = properties;
+        this.identity = identity;
     }
 
     @Transactional
@@ -88,7 +97,9 @@ public class StoredFileService {
 
     @Transactional
     public FileView get(UUID fileId) {
-        return StoredFileRepository.toView(requireReady(fileId));
+        StoredFileRow row = requireReady(fileId);
+        requireContractRead();
+        return StoredFileRepository.toView(row);
     }
 
     @Transactional
@@ -97,6 +108,7 @@ public class StoredFileService {
             throw new FileException(HttpStatus.BAD_REQUEST, "请求参数不合法");
         }
         UUID tenantId = openTenant();
+        requireContractRead();
         return new FilePage(
                 repository.listReady(tenantId, size, page * size),
                 page,
@@ -107,6 +119,7 @@ public class StoredFileService {
     @Transactional
     public PendingDownload open(UUID fileId) {
         StoredFileRow row = requireReady(fileId);
+        requireContractRead();
         return new PendingDownload(StoredFileRepository.toView(row), row.bucketName(), row.objectKey());
     }
 
@@ -126,11 +139,12 @@ public class StoredFileService {
         UUID tenantId = openTenant();
         StoredFileRow row = repository.find(tenantId, fileId)
                 .orElseThrow(() -> new FileException(HttpStatus.NOT_FOUND, "文件不存在"));
+        if (!"ready".equals(row.status()) && !"deleted".equals(row.status())) {
+            throw new FileException(HttpStatus.NOT_FOUND, "文件不存在");
+        }
+        requireContractRead();
         if ("deleted".equals(row.status())) {
             return StoredFileRepository.toView(row);
-        }
-        if (!"ready".equals(row.status())) {
-            throw new FileException(HttpStatus.NOT_FOUND, "文件不存在");
         }
         try {
             storage.delete(row.bucketName(), row.objectKey());
@@ -161,6 +175,16 @@ public class StoredFileService {
             throw new FileException(HttpStatus.NOT_FOUND, "文件不存在");
         }
         return row;
+    }
+
+    private void requireContractRead() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication == null || !(authentication.getPrincipal() instanceof AuthenticatedUser user)) {
+            throw new FileException(HttpStatus.UNAUTHORIZED, "未认证");
+        }
+        if (!identity.hasPermission(user.userId(), "contract:read")) {
+            throw new FileException(HttpStatus.FORBIDDEN, "无权查询合同");
+        }
     }
 
     private UUID openTenant() {

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import httpx
 
 from app.core.config import RERANKER_MODEL_NAME, RERANKER_MODELS, Settings
+from app.models.http_budget import CallBudget, call_client, post_json
 
 _MAX_ATTEMPTS = 3
 _MAX_BACKOFF_SECONDS = 2.0
@@ -75,9 +76,9 @@ class SiliconFlowReranker(Reranker):
         self.model_name = normalized_model
         self._api_key = api_key.strip()
         self._url = f"{normalized_url}/rerank"
+        self._budget = float(timeout_seconds)
         self._sleeper = sleeper or _sleep
-        self._owns_client = client is None
-        self._client = client or httpx.Client(timeout=httpx.Timeout(float(timeout_seconds)))
+        self._injected_client = client
 
     @classmethod
     def from_settings(
@@ -97,8 +98,7 @@ class SiliconFlowReranker(Reranker):
         )
 
     def close(self) -> None:
-        if self._owns_client:
-            self._client.close()
+        """Nothing persistent to close: each call owns its own HTTP client."""
 
     def score(self, query: str, documents: Sequence[str]) -> list[RerankScore]:
         question = _require_query(query)
@@ -106,36 +106,47 @@ class SiliconFlowReranker(Reranker):
         if not self._api_key:
             raise RerankConfigurationError("Reranker API Key 未配置")
         last_error: RerankAPIError | None = None
-        for attempt in range(_MAX_ATTEMPTS):
-            try:
-                response = self._client.post(
-                    self._url,
-                    headers={
-                        "Authorization": f"Bearer {self._api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": self.model_name,
-                        "query": question,
-                        "documents": passages,
-                        "instruction": _INSTRUCTION,
-                        "top_n": len(passages),
-                        "return_documents": False,
-                    },
-                )
-            except httpx.TimeoutException:
-                last_error = RerankAPIError("Rerank 请求超时")
-            except httpx.TransportError:
-                last_error = RerankAPIError("Rerank 连接失败")
-            else:
-                if response.status_code == 429 or response.status_code >= 500:
-                    last_error = _status_error(response)
-                elif response.status_code != 200:
-                    raise _status_error(response)
+        budget = CallBudget(self._budget, "rerank")
+        with call_client(self._injected_client, self._budget) as client:
+            for attempt in range(_MAX_ATTEMPTS):
+                if budget.exhausted(client):
+                    last_error = last_error or RerankAPIError("Rerank 请求超时")
+                    break
+                try:
+                    response = post_json(
+                        client,
+                        self._url,
+                        headers={
+                            "Authorization": f"Bearer {self._api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        payload={
+                            "model": self.model_name,
+                            "query": question,
+                            "documents": passages,
+                            "instruction": _INSTRUCTION,
+                            "top_n": len(passages),
+                            "return_documents": False,
+                        },
+                        budget_seconds=budget.remaining(),
+                    )
+                except httpx.TimeoutException:
+                    last_error = RerankAPIError("Rerank 请求超时")
+                except httpx.TransportError:
+                    last_error = RerankAPIError("Rerank 请求超时" if budget.exhausted(client) else "Rerank 连接失败")
                 else:
-                    return _parse_scores(response, expected_count=len(passages))
-            if attempt + 1 < _MAX_ATTEMPTS:
-                self._sleeper(min(_MAX_BACKOFF_SECONDS, 0.2 * (2**attempt)))
+                    if response.status_code == 429 or response.status_code >= 500:
+                        last_error = _status_error(response)
+                    elif response.status_code != 200:
+                        raise _status_error(response)
+                    else:
+                        return _parse_scores(response, expected_count=len(passages))
+                if attempt + 1 >= _MAX_ATTEMPTS or budget.exhausted(client):
+                    break
+                pause = budget.pause(attempt, _MAX_BACKOFF_SECONDS)
+                if pause <= 0:
+                    break
+                self._sleeper(pause)
         assert last_error is not None
         raise last_error
 

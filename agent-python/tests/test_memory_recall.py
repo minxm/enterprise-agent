@@ -154,7 +154,8 @@ def test_recall_scope_follows_the_trusted_actor_and_read_grant():
 
 
 def test_run_context_and_state_do_not_carry_identity_or_memory_fields():
-    assert set(RunContext.__dataclass_fields__) == {"memories"}
+    # db_budget is the Day102 request deadline object: no identity, no memory text.
+    assert set(RunContext.__dataclass_fields__) == {"memories", "db_budget"}
     assert "memory" not in KnowledgeQAState.__annotations__
     assert "memories" not in KnowledgeQAState.__annotations__
     context = RunContext(memories=(SENTINEL,))

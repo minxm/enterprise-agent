@@ -7,6 +7,8 @@
 !.env.example
 *.pem
 *.key
+# 隔离集成测试环境生成的口令文件
+agent-python/tests/_integration/
 
 # ==============================
 # Frontend - Node.js

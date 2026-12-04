@@ -1,4 +1,6 @@
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
 from app.core.config import Settings
@@ -7,12 +9,17 @@ from app.core.config import Settings
 def build_redis_client(host: str, port: int, password: str) -> Redis:
     if not host or not password:
         raise RuntimeError("Redis 连接配置不完整：需要 REDIS_HOST 和 REDIS_PASSWORD")
+    # redis-py 8 retries a timed-out or refused command ten times with backoff
+    # by default. That turns two-second socket limits into tens of seconds
+    # inside a worker thread that shutdown waits for. A command now ends after
+    # one connect attempt and one read: at most about four seconds.
     return Redis(
         host=host,
         port=port,
         password=password,
         socket_connect_timeout=2,
         socket_timeout=2,
+        retry=Retry(NoBackoff(), 0),
         decode_responses=True,
     )
 

@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.UUID;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -62,13 +63,19 @@ public class InternalKnowledgeQaTicketController {
         return MessageDigest.isEqual(expectedBytes, providedBytes);
     }
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record KnowledgeQaTicketView(
             UUID tenantId,
             UUID actorId,
             UUID conversationId,
             String action,
             boolean allowTenantRead,
-            Instant expiresAt) {
+            Instant expiresAt,
+            UUID grantId,
+            String memoryAction,
+            String scope,
+            String callerProof,
+            String requestId) {
 
         static KnowledgeQaTicketView from(Claim claim) {
             return new KnowledgeQaTicketView(
@@ -77,7 +84,12 @@ public class InternalKnowledgeQaTicketController {
                     claim.conversationId(),
                     claim.action(),
                     claim.allowTenantRead(),
-                    claim.expiresAt());
+                    claim.expiresAt(),
+                    claim.memoryGrantId(),
+                    claim.memoryAction(),
+                    claim.memoryScope(),
+                    claim.callerProof(),
+                    claim.requestId());
         }
     }
 }

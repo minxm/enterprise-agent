@@ -76,6 +76,11 @@ class ContractVersionConcurrencyTest {
             tenantId = tenant.id();
             TenantContext.set(tenantId);
             UserView user = identity.createUser("ada", "plain-secret-day14", "ada");
+            jdbc.queryForObject("select set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            UUID roleId = jdbc.queryForObject(
+                    "select id from business.role where tenant_id = ? and code = ?",
+                    UUID.class, tenantId, "contract_manager");
+            identity.assignRole(user.id(), roleId);
             AuthenticatedUser auth = new AuthenticatedUser(user.id(), tenantId, user.loginName());
             FileView first = files.upload(auth, "a.pdf", PDF);
             FileView second = files.upload(auth, "b.pdf", PDF);

@@ -3,6 +3,7 @@ import threading
 import time
 from pathlib import Path
 
+from integration_env import load_integration_env
 import pytest
 from psycopg import Connection, OperationalError
 from psycopg.errors import InsufficientPrivilege
@@ -242,19 +243,11 @@ def _connect(env: dict[str, str], user: str, password: str) -> Connection:
 
 
 def _root_env() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[2] / ".env"
-    if not path.is_file():
-        return {}
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip()
-    os.environ.setdefault("POSTGRES_HOST", values.get("POSTGRES_HOST", "127.0.0.1"))
-    os.environ.setdefault("POSTGRES_PORT", values.get("POSTGRES_PORT", "5432"))
-    os.environ.setdefault("POSTGRES_DB", values.get("POSTGRES_DB", ""))
-    os.environ.setdefault("AGENT_MIGRATOR_PASSWORD", values.get("AGENT_MIGRATOR_PASSWORD", ""))
-    os.environ.setdefault("AGENT_MIGRATOR_USER", "agent_migrator")
+    values = load_integration_env()
+    if values:
+        os.environ["POSTGRES_HOST"] = values.get("POSTGRES_HOST", "127.0.0.1")
+        os.environ["POSTGRES_PORT"] = values.get("POSTGRES_PORT", "5432")
+        os.environ["POSTGRES_DB"] = values["POSTGRES_DB"]
+        os.environ["AGENT_MIGRATOR_PASSWORD"] = values["AGENT_MIGRATOR_PASSWORD"]
+        os.environ["AGENT_MIGRATOR_USER"] = "agent_migrator"
     return values

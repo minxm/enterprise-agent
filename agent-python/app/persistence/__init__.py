@@ -1,9 +1,27 @@
 import asyncio
+import logging
 
 from app.core.config import Settings
 from app.persistence.checkpoint import CheckpointResources
+from app.persistence.connection_identity import POOL_AGENT, POOL_CHECKPOINT, process_connection_identity
 from app.persistence.postgres import PostgresResources, build_agent_conninfo
+from app.persistence.sql_budget import budget_from_settings
 from app.persistence.redis_client import RedisResources, build_redis
+
+logger = logging.getLogger(__name__)
+
+
+def _workers_still_running() -> int:
+    from app.agents.knowledge_qa.workers import active_worker_count
+
+    return active_worker_count()
+
+
+async def _close_named(name: str, closer) -> None:
+    try:
+        await closer()
+    except Exception as exc:
+        logger.warning("资源关闭失败 resource=%s error=%s", name, exc.__class__.__name__)
 
 
 class InfraResources:
@@ -13,32 +31,59 @@ class InfraResources:
         self.checkpoints: CheckpointResources | None = None
 
     async def open(self, settings: Settings) -> None:
-        postgres = PostgresResources(build_agent_conninfo(settings), settings.agent_app_password)
+        identity = process_connection_identity(settings)
+        budget = budget_from_settings(settings)
+        postgres = PostgresResources(
+            build_agent_conninfo(settings),
+            settings.agent_app_password,
+            identity.application_name(POOL_AGENT),
+            budget,
+        )
         redis = RedisResources(build_redis(settings), settings.redis_password)
-        checkpoints = CheckpointResources(build_agent_conninfo(settings), settings.agent_app_password)
+        checkpoints = CheckpointResources(
+            build_agent_conninfo(settings),
+            settings.agent_app_password,
+            identity.application_name(POOL_CHECKPOINT),
+            budget,
+        )
         try:
             await postgres.open()
             await redis.open()
             await asyncio.to_thread(checkpoints.open)
         except Exception:
-            await postgres.close()
-            await redis.close()
-            await asyncio.to_thread(checkpoints.close)
+            await _close_named("postgres", postgres.close)
+            await _close_named("redis", redis.close)
+            await _close_named("checkpoint", lambda: asyncio.to_thread(checkpoints.close))
             raise
         self.postgres = postgres
         self.redis = redis
         self.checkpoints = checkpoints
 
     async def close(self) -> None:
+        """Close every pool even when one of them raises.
+
+        Checkpoint is closed before the business pool. A failure is logged and
+        does not skip the remaining pools. This is process shutdown, not an
+        authorization decision.
+        """
+        active = _workers_still_running()
+        if active:
+            logger.error("拒绝关闭连接池，工作线程仍在运行 count=%s", active)
+            return
+        logger.info("开始关闭基础设施顺序=redis,checkpoint,postgres active_workers=0")
         if self.redis is not None:
-            await self.redis.close()
+            redis = self.redis
             self.redis = None
+            await _close_named("redis", redis.close)
         if self.checkpoints is not None:
-            await asyncio.to_thread(self.checkpoints.close)
+            checkpoints = self.checkpoints
             self.checkpoints = None
+            await _close_named("checkpoint", lambda: asyncio.to_thread(checkpoints.close))
         if self.postgres is not None:
-            await self.postgres.close()
+            postgres = self.postgres
             self.postgres = None
+            await _close_named("postgres", postgres.close)
+        logger.info("基础设施关闭调用已结束")
 
 
 infra = InfraResources()

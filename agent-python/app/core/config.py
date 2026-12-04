@@ -1,7 +1,10 @@
+import os
 from urllib.parse import urlparse
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.runtime_budget import validate_runtime_budget
 
 EMBEDDING_MODEL_NAME = "Qwen/Qwen3-Embedding-0.6B"
 EMBEDDING_WIDTH = 1024
@@ -19,9 +22,17 @@ RAG_RETRIEVAL_STRATEGIES = frozenset({"vector", "hybrid", "hybrid_rerank"})
 RAG_FAILURE_POLICIES = frozenset({"strict", "fallback"})
 
 
+def _dotenv_files() -> tuple[str, ...] | None:
+    # 集成测试把它设为 1，保证 Settings 只读进程环境变量，不会顺手读到仓库根目录的真实 .env。
+    # 生产启动不设置它，行为不变。
+    if os.environ.get("AGENT_DISABLE_DOTENV") == "1":
+        return None
+    return (".env", "../.env")
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=(".env", "../.env"),
+        env_file=_dotenv_files(),
         env_file_encoding="utf-8",
         extra="ignore",
         hide_input_in_errors=True,
@@ -41,6 +52,8 @@ class Settings(BaseSettings):
     redis_port: int = 6379
     redis_password: str = ""
     enterprise_infra_enabled: bool = False
+    memory_authorization_mode: str = "legacy"
+    build_version: str = ""
     siliconflow_api_key: str = ""
     siliconflow_base_url: str = "https://api.siliconflow.cn/v1"
     embedding_model: str = EMBEDDING_MODEL_NAME
@@ -66,6 +79,13 @@ class Settings(BaseSettings):
     agent_internal_token: str = ""
     java_base_url: str = ""
     java_timeout_seconds: float = 5.0
+    postgres_statement_timeout_ms: int = 10_000
+    postgres_lock_timeout_ms: int = 3_000
+    postgres_idle_in_transaction_timeout_ms: int = 10_000
+    postgres_request_budget_ms: int = 10_000
+    knowledge_qa_worker_join_seconds: float | None = None
+    contract_review_model_enabled: bool = False
+    contract_review_batch_chars: int = 6000
 
     @model_validator(mode="after")
     def _check_embedding_settings(self) -> "Settings":
@@ -147,10 +167,43 @@ class Settings(BaseSettings):
         java_timeout = self.java_timeout_seconds
         if isinstance(java_timeout, bool) or not isinstance(java_timeout, (int, float)) or not 0 < float(java_timeout) <= 30:
             raise ValueError("JAVA_TIMEOUT_SECONDS 必须在 0 到 30 秒之间")
+        self._check_postgres_timeouts()
+        self._check_contract_review()
         self._check_runtime_mode()
+        validate_runtime_budget(self, self.knowledge_qa_worker_join_seconds)
         return self
 
+    def _check_postgres_timeouts(self) -> None:
+        statement = self.postgres_statement_timeout_ms
+        lock = self.postgres_lock_timeout_ms
+        idle = self.postgres_idle_in_transaction_timeout_ms
+        if type(statement) is not int or not 200 <= statement <= 30_000:
+            raise ValueError("POSTGRES_STATEMENT_TIMEOUT_MS 必须在 200 到 30000 毫秒之间")
+        if type(lock) is not int or not 200 <= lock <= 10_000:
+            raise ValueError("POSTGRES_LOCK_TIMEOUT_MS 必须在 200 到 10000 毫秒之间")
+        if type(idle) is not int or not 200 <= idle <= 30_000:
+            raise ValueError("POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS 必须在 200 到 30000 毫秒之间")
+        if lock > statement:
+            raise ValueError("POSTGRES_LOCK_TIMEOUT_MS 不能大于 POSTGRES_STATEMENT_TIMEOUT_MS")
+        request_budget = self.postgres_request_budget_ms
+        if type(request_budget) is not int or not statement <= request_budget <= 30_000:
+            raise ValueError("POSTGRES_REQUEST_BUDGET_MS 不能小于单条 SQL 上限，也不能大于 30000 毫秒")
+
+    def _check_contract_review(self) -> None:
+        if type(self.contract_review_model_enabled) is not bool:
+            raise ValueError("CONTRACT_REVIEW_MODEL_ENABLED 必须是布尔值")
+        batch = self.contract_review_batch_chars
+        if type(batch) is not int or not 20 <= batch <= 12_000:
+            raise ValueError("CONTRACT_REVIEW_BATCH_CHARS 必须在 20 到 12000 之间")
+
     def _check_runtime_mode(self) -> None:
+        self.build_version = str(self.build_version).strip()
+        mode = str(self.memory_authorization_mode).strip().lower()
+        if mode not in {"legacy", "grant"}:
+            raise ValueError("必须明确配置 memory 授权模式")
+        self.memory_authorization_mode = mode
+        if mode == "grant" and (not str(self.java_base_url).strip() or not str(self.agent_internal_token).strip()):
+            raise ValueError("grant 模式缺少 Java 兑换配置")
         env_name = self.app_env.strip().lower()
         if env_name not in {"dev", "prod"}:
             raise ValueError("APP_ENV 必须是 dev 或 prod")

@@ -321,6 +321,11 @@ class ContractVersionIntegrationTest {
         TenantView tenant = identity.createTenant(tenantCode, tenantCode);
         TenantContext.set(tenant.id());
         UserView user = identity.createUser(username, PASSWORD, username);
+        jdbc.queryForObject("select set_config('app.tenant_id', ?, true)", String.class, tenant.id().toString());
+        UUID roleId = jdbc.queryForObject(
+                "select id from business.role where tenant_id = ? and code = ?",
+                UUID.class, tenant.id(), "contract_manager");
+        identity.assignRole(user.id(), roleId);
         TenantContext.clear();
         return new Account(tenant, user);
     }

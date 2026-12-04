@@ -1,0 +1,301 @@
+"""Model structured review, evidence checks, and keyword fallback."""
+
+from __future__ import annotations
+
+import json
+from uuid import uuid4
+
+from langgraph.checkpoint.memory import MemorySaver
+
+from app.agents.contract_review.builder import build_contract_review_graph
+from app.agents.contract_review.model_review import plan_batches
+from app.agents.contract_review.service import ContractReviewService, ReviewFlowError, checkpoint_thread_id
+from app.agents.contract_review.text import ContractChunk, build_review
+from app.core.config import Settings
+from app.models.chat import ChatAPIError
+from test_contract_review_graph import BoundText, Directory, _events, _task
+
+
+def test_model_switch_defaults_off():
+    assert Settings.model_fields["contract_review_model_enabled"].default is False
+
+
+class Chat:
+    def __init__(self, responder) -> None:
+        self.calls = 0
+        self.prompts: list[str] = []
+        self._responder = responder
+
+    def complete(self, *, system: str, user: str) -> str:
+        self.calls += 1
+        self.prompts.append(user)
+        return self._responder(user)
+
+
+class Chunks:
+    def __init__(self, chunks: list[ContractChunk]) -> None:
+        self.chunks = chunks
+        self.loads = 0
+        self.reads = 0
+
+    def load_chunks(self, task: dict) -> list[ContractChunk]:
+        self.loads += 1
+        if not self.chunks:
+            raise ReviewFlowError(409, "知识入库尚未完成")
+        return list(self.chunks)
+
+    def read(self, task: dict) -> dict:
+        self.reads += 1
+        rows = [(item.document_id, item.checksum, item.chunk_index, item.content) for item in self.chunks]
+        return build_review(task, rows)
+
+
+def _chunk(text: str, index: int = 0, chunk_id: str | None = None) -> ContractChunk:
+    return ContractChunk("doc-1", "abc", chunk_id or str(uuid4()), index, text)
+
+
+def _risk(chunk: ContractChunk, **changes) -> dict:
+    body = {
+        "risk_level": "medium",
+        "risk_category": "payment",
+        "clause_name": "Payment",
+        "risk_description": "付款条款需要人工核对",
+        "original_text": chunk.content,
+        "chunk_id": chunk.chunk_id,
+        "chunk_index": chunk.chunk_index,
+        "recommendation": "核对付款节点",
+        "confidence": 0.8,
+        "evidence_status": "verified_contract_text",
+        "fileId": "forged-file",
+        "versionId": "forged-version",
+        "legal_basis": "民法典第577条",
+    }
+    body.update(changes)
+    return body
+
+
+def _service(task, reader, chat, *, enabled=True, batch=6000):
+    directory = Directory(task)
+    saver = MemorySaver()
+    service = ContractReviewService(
+        directory,
+        saver,
+        reader,
+        chat=chat,
+        model_enabled=enabled,
+        batch_chars=batch,
+    )
+    return service, directory, saver
+
+
+def _review(service, task):
+    events = _events(service, "start", task)
+    assert [name for name, _ in events] == ["run_started", "review_ready", "approval_required"]
+    return events[1][1]
+
+
+def test_disabled_switch_keeps_the_keyword_review_and_does_not_call_the_model():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chat = Chat(lambda _user: "should-not-run")
+    service, _, _ = _service(task, BoundText(), chat, enabled=False)
+    review = _review(service, task)
+    assert chat.calls == 0
+    assert "method" not in review
+    assert review["source"] == "ingested_document"
+    assert review["findings"] == [{"code": "payment_term", "message": "入库文本包含付款条款。"}]
+    direct = build_review(task, [("doc-1", "abc", 0, "Payment term is clause three.")])
+    assert "method" not in direct
+
+
+def test_valid_model_risk_is_stored_with_snapshot_identifiers():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chunk = _chunk("Payment term is clause three.")
+    chat = Chat(lambda _user: json.dumps({"risks": [_risk(chunk)]}))
+    service, directory, saver = _service(task, Chunks([chunk]), chat)
+    review = _review(service, task)
+    assert review["method"] == "model_structured"
+    assert review["fileId"] == task["file_id"]
+    assert review["versionId"] == task["version_id"]
+    assert review["contractId"] == task["contract_id"]
+    assert review["risks"][0]["original_text"] == chunk.content
+    assert review["risks"][0]["fileId"] == task["file_id"]
+    assert review["risks"][0]["evidence_status"] == "verified_contract_text"
+    assert "legal_basis" not in review["risks"][0]
+    assert "forged-file" not in json.dumps(review)
+    assert review["findings"][0]["code"] == "ingested_text"
+    assert review["findings"][1]["code"] == "model_risk"
+    saved = build_contract_review_graph(saver).get_state(
+        {"configurable": {"thread_id": checkpoint_thread_id(task["tenant_id"], task["thread_id"])}}
+    )
+    assert saved.next == ("human_gate",)
+    directory.task["status"] = "approved"
+    directory.task["decision"] = "approved"
+    completed = _events(service, "resume", task)
+    assert completed[-1][1]["applied"] == 1
+    assert chat.calls == 1
+
+
+def test_restart_and_resume_do_not_call_the_model_again():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chunk = _chunk("Payment term is clause three.")
+    chat = Chat(lambda _user: json.dumps({"risks": [_risk(chunk)]}))
+    reader = Chunks([chunk])
+    service, directory, saver = _service(task, reader, chat)
+    first = _review(service, task)
+    restarted = ContractReviewService(
+        directory, saver, reader, chat=chat, model_enabled=True, batch_chars=6000
+    )
+    again = _review(restarted, task)
+    assert again == first
+    assert chat.calls == 1
+    directory.task["status"] = "rejected"
+    directory.task["decision"] = "rejected"
+    resumed = _events(restarted, "resume", task)
+    assert resumed[-1][1]["branch"] == "rejected"
+    assert chat.calls == 1
+    assert reader.loads == 1
+
+
+def test_bad_excerpt_chunk_identity_and_schema_fall_back():
+    text = "Payment term is clause three."
+    cases = [
+        {"original_text": "this sentence is not in the contract"},
+        {"chunk_id": str(uuid4())},
+        {"chunk_index": 4},
+        {"original_text": ""},
+        {"confidence": 1.5},
+        {"evidence_status": "verified_contract_text", "original_text": "   "},
+    ]
+    for changes in cases:
+        task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+        chunk = _chunk(text)
+        chat = Chat(lambda _user, payload=changes, current=chunk: json.dumps({"risks": [_risk(current, **payload)]}))
+        reader = Chunks([chunk])
+        service, _, _ = _service(task, reader, chat)
+        review = _review(service, task)
+        assert review["method"] == "keyword_fallback"
+        assert "risks" not in review
+        assert "this sentence is not in the contract" not in json.dumps(review)
+        assert reader.reads == 1
+
+
+def test_invalid_json_and_request_failure_fall_back_without_leaking_the_error():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chunk = _chunk("Payment term is clause three.")
+
+    def broken(_user: str) -> str:
+        raise ChatAPIError("SECRET-MODEL-BODY")
+
+    for responder in (lambda _user: "not-json", broken):
+        chat = Chat(responder)
+        service, _, _ = _service(task, Chunks([chunk]), chat)
+        events = _events(service, "start", task)
+        rendered = json.dumps(events, ensure_ascii=False)
+        assert events[1][1]["method"] == "keyword_fallback"
+        assert "SECRET-MODEL-BODY" not in rendered
+        assert "not-json" not in rendered
+
+
+def test_mixed_risks_keep_only_verified_quotes_and_drop_invented_law():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chunk = _chunk("Payment term is clause three.")
+    invented = _risk(
+        chunk,
+        original_text="根据民法典应当承担违约责任",
+        clause_name="不存在的条款",
+        risk_description="根据民法典第577条，付款过短",
+    )
+    valid = _risk(chunk, risk_description="根据民法典第577条，付款过短", clause_name="不存在的条款")
+
+    def respond(_user: str) -> str:
+        return json.dumps({"risks": [invented, valid]})
+
+    service, _, _ = _service(task, Chunks([chunk]), Chat(respond))
+    review = _review(service, task)
+    assert review["method"] == "model_structured"
+    assert len(review["risks"]) == 1
+    assert review["risks"][0]["original_text"] == chunk.content
+    assert review["risks"][0]["clause_name"] == ""
+    assert review["risks"][0]["risk_description"] == "风险说明超出合同原文，未采信摘录之外的法律依据。"
+    assert "民法典" not in json.dumps(review, ensure_ascii=False)
+    assert "不存在的条款" not in json.dumps(review, ensure_ascii=False)
+
+
+def test_unsupported_only_output_falls_back():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chunk = _chunk("Payment term is clause three.")
+    payload = _risk(chunk, evidence_status="unsupported", original_text="")
+    chat = Chat(lambda _user: json.dumps({"risks": [payload]}))
+    service, _, _ = _service(task, Chunks([chunk]), chat)
+    review = _review(service, task)
+    assert review["method"] == "keyword_fallback"
+
+
+def test_batches_cover_every_chunk_and_cannot_quote_another_batch():
+    first = _chunk("alpha payment clause one.", 0)
+    second = _chunk("beta confidentiality clause.", 1)
+    third = _chunk("gamma liability clause end.", 2)
+    chunks = [first, second, third]
+    chat = Chat(lambda user: _quote_visible(user, chunks))
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    service, _, _ = _service(task, Chunks(chunks), chat, batch=40)
+    review = _review(service, task)
+    assert chat.calls == 3
+    assert {item["chunk_id"] for item in review["risks"]} == {first.chunk_id, second.chunk_id, third.chunk_id}
+    for prompt, chunk in zip(chat.prompts, chunks, strict=True):
+        assert chunk.chunk_id in prompt
+        assert chunk.content in prompt
+        for other in chunks:
+            if other is not chunk:
+                assert other.content not in prompt
+    foreign = _chunk("other file sentence.", 9, str(uuid4()))
+    assert foreign.content not in json.dumps(review)
+
+
+def test_long_chunk_slices_keep_the_same_id_and_cover_the_text():
+    text = "abcdefghijklmnopqrstuvwxyz0123456789"
+    chunk = _chunk(text)
+    batches = plan_batches([chunk], 10)
+    flat = [piece for batch in batches for piece in batch]
+    assert "".join(piece.content for piece in flat) == text
+    assert {piece.chunk_id for piece in flat} == {chunk.chunk_id}
+    assert {piece.chunk_index for piece in flat} == {0}
+
+    def respond(user: str) -> str:
+        if "0123456789" in user:
+            return json.dumps({"risks": [_risk(chunk, original_text="0123456789")]})
+        return json.dumps({"risks": []})
+
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chat = Chat(respond)
+    service, _, _ = _service(task, Chunks([chunk]), chat, batch=20)
+    review = _review(service, task)
+    assert review["method"] == "model_structured"
+    assert review["chunkCount"] == 1
+    assert review["risks"][0]["original_text"] == "0123456789"
+    assert review["risks"][0]["chunk_id"] == chunk.chunk_id
+    assert "".join(prompt.split("text:\n", 1)[-1] for prompt in chat.prompts) == text
+
+
+def test_missing_chunks_do_not_emit_a_review():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chat = Chat(lambda _user: "{}")
+    service, _, _ = _service(task, Chunks([]), chat)
+    try:
+        _events(service, "start", task)
+    except ReviewFlowError as exc:
+        assert exc.status_code == 409
+    else:
+        raise AssertionError("empty knowledge produced a review")
+    assert chat.calls == 0
+
+
+def _quote_visible(user: str, chunks: list[ContractChunk]) -> str:
+    visible = [chunk for chunk in chunks if chunk.content in user]
+    if len(visible) != 1:
+        return json.dumps({"risks": []})
+    chunk = visible[0]
+    forged = _risk(chunks[0], original_text=chunks[0].content, chunk_id=chunks[0].chunk_id, chunk_index=0)
+    own = _risk(chunk, original_text=chunk.content, clause_name="")
+    risks = [forged, own] if chunk is not chunks[0] else [own]
+    return json.dumps({"risks": risks})

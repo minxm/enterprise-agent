@@ -13,6 +13,7 @@ from collections.abc import Callable
 import httpx
 
 from app.core.config import CHAT_MODEL_NAME, EMBEDDING_MODEL_NAME, Settings
+from app.models.http_budget import CallBudget, call_client, post_json
 
 _MAX_ATTEMPTS = 3
 _MAX_BACKOFF_SECONDS = 2.0
@@ -65,9 +66,9 @@ class ChatClient:
         self._api_key = api_key.strip()
         self._url = f"{normalized_url}/chat/completions"
         self._max_tokens = max_tokens
+        self._budget = float(timeout_seconds)
         self._sleeper = sleeper or _sleep
-        self._owns_client = client is None
-        self._client = client or httpx.Client(timeout=httpx.Timeout(float(timeout_seconds)))
+        self._injected_client = client
 
     @classmethod
     def from_settings(
@@ -88,8 +89,7 @@ class ChatClient:
         )
 
     def close(self) -> None:
-        if self._owns_client:
-            self._client.close()
+        """Nothing persistent to close: each call owns its own HTTP client."""
 
     def complete(self, *, system: str, user: str) -> str:
         if not isinstance(system, str) or not system.strip():
@@ -99,37 +99,48 @@ class ChatClient:
         if not self._api_key:
             raise ChatConfigurationError("SILICONFLOW_API_KEY 未配置")
         last_error: ChatAPIError | None = None
-        for attempt in range(_MAX_ATTEMPTS):
-            try:
-                response = self._client.post(
-                    self._url,
-                    headers={
-                        "Authorization": f"Bearer {self._api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": self.model_name,
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": user},
-                        ],
-                        "temperature": _TEMPERATURE,
-                        "max_tokens": self._max_tokens,
-                    },
-                )
-            except httpx.TimeoutException:
-                last_error = ChatAPIError("Chat 请求超时")
-            except httpx.TransportError:
-                last_error = ChatAPIError("Chat 连接失败")
-            else:
-                if response.status_code == 429 or response.status_code >= 500:
-                    last_error = _status_error(response)
-                elif response.status_code != 200:
-                    raise _status_error(response)
+        budget = CallBudget(self._budget, "chat")
+        with call_client(self._injected_client, self._budget) as client:
+            for attempt in range(_MAX_ATTEMPTS):
+                if budget.exhausted(client):
+                    last_error = last_error or ChatAPIError("Chat 请求超时")
+                    break
+                try:
+                    response = post_json(
+                        client,
+                        self._url,
+                        headers={
+                            "Authorization": f"Bearer {self._api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        payload={
+                            "model": self.model_name,
+                            "messages": [
+                                {"role": "system", "content": system},
+                                {"role": "user", "content": user},
+                            ],
+                            "temperature": _TEMPERATURE,
+                            "max_tokens": self._max_tokens,
+                        },
+                        budget_seconds=budget.remaining(),
+                    )
+                except httpx.TimeoutException:
+                    last_error = ChatAPIError("Chat 请求超时")
+                except httpx.TransportError:
+                    last_error = ChatAPIError("Chat 请求超时" if budget.exhausted(client) else "Chat 连接失败")
                 else:
-                    return _parse_completion(response, model=self.model_name)
-            if attempt + 1 < _MAX_ATTEMPTS:
-                self._sleeper(min(_MAX_BACKOFF_SECONDS, 0.2 * (2**attempt)))
+                    if response.status_code == 429 or response.status_code >= 500:
+                        last_error = _status_error(response)
+                    elif response.status_code != 200:
+                        raise _status_error(response)
+                    else:
+                        return _parse_completion(response, model=self.model_name)
+                if attempt + 1 >= _MAX_ATTEMPTS or budget.exhausted(client):
+                    break
+                pause = budget.pause(attempt, _MAX_BACKOFF_SECONDS)
+                if pause <= 0:
+                    break
+                self._sleeper(pause)
         assert last_error is not None
         raise last_error
 

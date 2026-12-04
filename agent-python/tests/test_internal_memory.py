@@ -11,15 +11,20 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.routes.internal_memory import router
+from app.clients.java_backend.client import JavaBackendClient, JavaBackendError
 from app.core.config import settings
 from app.core.errors import install_exception_handlers
 from app.main import app as runtime
 from app.memory.context import MemoryAccessContext
 from app.memory.errors import MemoryForbidden, MemoryNotFound, MemoryVersionConflict
 from app.memory.service import MemoryRecord, MemoryService
+from tests.memory_grants import MemoryGrantBook, UnavailableMemoryGrants
+
+import httpx
 
 TOKEN = "test-internal-token"
 TENANT = UUID("00000000-0000-4000-8000-00000000e391")
+OTHER_TENANT = UUID("00000000-0000-4000-8000-00000000e392")
 ACTOR = UUID("00000000-0000-4000-8000-00000000a391")
 OTHER = UUID("00000000-0000-4000-8000-00000000a392")
 MEMORY = UUID("00000000-0000-4000-8000-00000000d391")
@@ -105,12 +110,19 @@ class RecordingMemory(MemoryService):
 def test_missing_or_wrong_internal_token_is_rejected(monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
-    with TestClient(_app(service)) as client:
+    book = MemoryGrantBook()
+    ticket = book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")
+    with TestClient(_app(service, book)) as client:
         missing = client.post("/internal/v1/memories", json=_create())
-        wrong = client.post("/internal/v1/memories", json=_create(), headers={"X-Agent-Token": "other-token"})
+        wrong = client.post(
+            "/internal/v1/memories",
+            json=_create(),
+            headers={"X-Agent-Token": "other-token", "X-Memory-Ticket": ticket},
+        )
     assert missing.status_code == 401
     assert wrong.status_code == 401
     assert service.calls == []
+    assert ticket in book.pending
     assert TOKEN not in missing.text
     assert TOKEN not in wrong.text
     assert "traceback" not in missing.text.lower()
@@ -119,8 +131,10 @@ def test_missing_or_wrong_internal_token_is_rejected(monkeypatch):
 def test_valid_token_creates_a_user_memory(monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
-    with TestClient(_app(service)) as client:
-        response = client.post("/internal/v1/memories", headers=_headers(), json=_create())
+    book = MemoryGrantBook()
+    ticket = book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")
+    with TestClient(_app(service, book)) as client:
+        response = client.post("/internal/v1/memories", headers=_headers(ticket), json=_create())
     assert response.status_code == 200
     body = response.json()
     assert body["scope"] == "user"
@@ -130,6 +144,7 @@ def test_valid_token_creates_a_user_memory(monkeypatch):
     assert "confidence" not in body
     assert "content_sha256" not in body
     assert TOKEN not in response.text
+    assert ticket not in response.text
     context = service.calls[0][1]
     assert isinstance(context, MemoryAccessContext)
     assert context.tenant_id == TENANT
@@ -138,56 +153,58 @@ def test_valid_token_creates_a_user_memory(monkeypatch):
     assert context.allow_tenant_write is False
 
 
-def test_missing_caller_illegal_uuid_and_non_boolean_grants_are_rejected(monkeypatch):
+def test_missing_ticket_illegal_uuid_and_old_identity_fields_are_rejected(monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
-    with TestClient(_app(service)) as client:
-        missing_caller = client.post(
-            "/internal/v1/memories",
-            headers=_headers(),
-            json={"scope": "user", "memory_type": "preference", "content": BODY},
-        )
-        illegal_uuid = client.get(
-            "/internal/v1/memories/not-a-uuid",
-            headers=_headers(),
-            params=_params(False, False),
-        )
+    book = MemoryGrantBook()
+    ticket = book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")
+    list_ticket = book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_list_user", scope="user")
+    with TestClient(_app(service, book)) as client:
+        missing_ticket = client.post("/internal/v1/memories", headers=_headers(), json=_create())
+        illegal_uuid = client.get("/internal/v1/memories/not-a-uuid", headers=_headers(ticket))
         text_bool = client.post(
             "/internal/v1/memories",
-            headers=_headers(),
-            json=_create(allow_tenant_read="true"),
+            headers=_headers(ticket),
+            json={**_create(), "allow_tenant_read": "true"},
         )
         query_bool = client.get(
             "/internal/v1/memories",
-            headers=_headers(),
-            params={**_params(False, False), "allow_tenant_read": "yes"},
+            headers=_headers(list_ticket),
+            params={"allow_tenant_read": "yes", "tenant_id": str(OTHER_TENANT), "actor_id": str(OTHER)},
         )
-    assert missing_caller.status_code == 422
+    assert missing_ticket.status_code == 401
     assert illegal_uuid.status_code == 422
     assert text_bool.status_code == 422
     assert query_bool.status_code == 422
     assert service.calls == []
-    for response in (missing_caller, illegal_uuid, text_bool):
+    assert ticket in book.pending
+    assert list_ticket in book.pending
+    assert missing_ticket.json()["message"] == "请求无法完成"
+    for response in (illegal_uuid, text_bool):
         assert response.json()["message"] == "请求参数不合法"
     assert query_bool.json()["message"] == "请求无法完成"
-    for response in (missing_caller, illegal_uuid, text_bool, query_bool):
-        assert TOKEN not in response.text
-        assert BODY not in response.text
 
 
 def test_tenant_create_requires_write_and_user_create_does_not(monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
-    with TestClient(_app(service)) as client:
+    book = MemoryGrantBook()
+    denied_ticket = book.issue(
+        tenant_id=TENANT, actor_id=ACTOR, action="memory_create_tenant", scope="tenant", allow_tenant_write=False
+    )
+    allowed_ticket = book.issue(
+        tenant_id=TENANT, actor_id=ACTOR, action="memory_create_tenant", scope="tenant", allow_tenant_write=True
+    )
+    with TestClient(_app(service, book)) as client:
         denied = client.post(
             "/internal/v1/memories",
-            headers=_headers(),
+            headers=_headers(denied_ticket),
             json=_create(scope="tenant"),
         )
         allowed = client.post(
             "/internal/v1/memories",
-            headers=_headers(),
-            json=_create(scope="tenant", allow_tenant_write=True),
+            headers=_headers(allowed_ticket),
+            json=_create(scope="tenant"),
         )
     assert denied.status_code == 403
     assert allowed.status_code == 200
@@ -200,46 +217,79 @@ def test_tenant_create_requires_write_and_user_create_does_not(monkeypatch):
 def test_user_memory_is_hidden_from_another_actor(monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
-    with TestClient(_app(service)) as client:
-        created = client.post("/internal/v1/memories", headers=_headers(), json=_create())
-        memory_id = created.json()["id"]
-        hidden = client.get(
-            f"/internal/v1/memories/{memory_id}",
-            headers=_headers(),
-            params=_params(False, False, actor=OTHER),
+    book = MemoryGrantBook()
+    created_ticket = book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")
+    with TestClient(_app(service, book)) as client:
+        created = client.post("/internal/v1/memories", headers=_headers(created_ticket), json=_create())
+        memory_id = UUID(created.json()["id"])
+        hidden_ticket = book.issue(
+            tenant_id=TENANT, actor_id=OTHER, action="memory_get", memory_id=memory_id
         )
+        hidden = client.get(f"/internal/v1/memories/{memory_id}", headers=_headers(hidden_ticket))
     assert created.status_code == 200
     assert hidden.status_code == 404
     assert BODY not in hidden.text
     assert hidden.json()["message"] == "请求无法完成"
+    assert service.calls[-1][1].actor_id == OTHER
 
 
 def test_tenant_read_and_write_are_independent(monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
-    with TestClient(_app(service)) as client:
+    book = MemoryGrantBook()
+    created_ticket = book.issue(
+        tenant_id=TENANT,
+        actor_id=ACTOR,
+        action="memory_create_tenant",
+        scope="tenant",
+        allow_tenant_write=True,
+    )
+    with TestClient(_app(service, book)) as client:
         created = client.post(
             "/internal/v1/memories",
-            headers=_headers(),
-            json=_create(scope="tenant", allow_tenant_write=True, content="租户共享口径"),
+            headers=_headers(created_ticket),
+            json=_create(scope="tenant", content="租户共享口径"),
         )
-        memory_id = created.json()["id"]
-        listed = client.get("/internal/v1/memories", headers=_headers(), params=_params(False, True))
+        memory_id = UUID(created.json()["id"])
+        listed = client.get(
+            "/internal/v1/memories",
+            headers=_headers(book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_list_user", scope="user")),
+            params={"scope": "user"},
+        )
         hidden = client.get(
             f"/internal/v1/memories/{memory_id}",
-            headers=_headers(),
-            params=_params(False, True),
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_get",
+                memory_id=memory_id,
+                allow_tenant_write=True,
+            )),
         )
         denied_update = client.put(
             f"/internal/v1/memories/{memory_id}",
-            headers=_headers(),
-            json=_change(allow_tenant_write=False),
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_update",
+                memory_id=memory_id,
+                expected_version=1,
+                allow_tenant_read=True,
+            )),
+            json=_change(),
         )
         denied_delete = client.request(
             "DELETE",
             f"/internal/v1/memories/{memory_id}",
-            headers=_headers(),
-            json=_version(allow_tenant_write=False),
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_delete",
+                memory_id=memory_id,
+                expected_version=1,
+                allow_tenant_read=True,
+            )),
+            json=_version(),
         )
     assert created.status_code == 200
     assert listed.status_code == 200
@@ -255,23 +305,46 @@ def test_tenant_read_and_write_are_independent(monkeypatch):
 def test_version_conflict_archive_and_delete_shapes(monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
-    with TestClient(_app(service)) as client:
-        created = client.post("/internal/v1/memories", headers=_headers(), json=_create())
-        memory_id = created.json()["id"]
+    book = MemoryGrantBook()
+    with TestClient(_app(service, book)) as client:
+        created = client.post(
+            "/internal/v1/memories",
+            headers=_headers(book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")),
+            json=_create(),
+        )
+        memory_id = UUID(created.json()["id"])
         conflict = client.put(
             f"/internal/v1/memories/{memory_id}",
-            headers=_headers(),
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_update",
+                memory_id=memory_id,
+                expected_version=9,
+            )),
             json=_change(expected_version=9),
         )
         archived = client.post(
             f"/internal/v1/memories/{memory_id}/archive",
-            headers=_headers(),
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_archive",
+                memory_id=memory_id,
+                expected_version=1,
+            )),
             json=_version(),
         )
         removed = client.request(
             "DELETE",
             f"/internal/v1/memories/{memory_id}",
-            headers=_headers(),
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_delete",
+                memory_id=memory_id,
+                expected_version=2,
+            )),
             json=_version(expected_version=2),
         )
     assert conflict.status_code == 409
@@ -288,29 +361,144 @@ def test_version_conflict_archive_and_delete_shapes(monkeypatch):
 def test_request_cannot_override_source_confidence_or_identity(monkeypatch):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
+    book = MemoryGrantBook()
+    ticket = book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")
     forged = _create()
     forged["source"] = "authorized_workflow"
     forged["confidence"] = "0.10"
     forged["user_id"] = str(OTHER)
     forged["tenant_id"] = str(uuid4())
-    with TestClient(_app(service)) as client:
-        response = client.post("/internal/v1/memories", headers=_headers(), json=forged)
+    forged["caller"] = {
+        "tenant_id": str(OTHER_TENANT),
+        "actor_id": str(OTHER),
+        "allow_tenant_read": True,
+        "allow_tenant_write": True,
+    }
+    with TestClient(_app(service, book)) as client:
+        response = client.post("/internal/v1/memories", headers=_headers(ticket), json=forged)
         query = client.get(
             "/internal/v1/memories",
-            headers=_headers(),
-            params={**_params(False, False), "source": "user_explicit", "confidence": "1"},
+            headers=_headers(ticket),
+            params={"source": "user_explicit", "confidence": "1", "actor_id": str(OTHER)},
         )
     assert response.status_code == 422
     assert query.status_code == 422
     assert service.calls == []
+    assert ticket in book.pending
+
+
+def test_forged_identity_does_not_replace_the_redeemed_actor(monkeypatch):
+    monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
+    service = RecordingMemory()
+    book = MemoryGrantBook()
+    ticket = book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_list_user", scope="user")
+    with TestClient(_app(service, book)) as client:
+        response = client.get(
+            "/internal/v1/memories",
+            headers=_headers(ticket),
+            params={"scope": "user"},
+        )
+    assert response.status_code == 200
+    assert service.calls[0][1].tenant_id == TENANT
+    assert service.calls[0][1].actor_id == ACTOR
+    assert service.calls[0][1].allow_tenant_read is False
+    assert service.calls[0][1].allow_tenant_write is False
+
+
+def test_ticket_action_memory_and_version_must_match(monkeypatch):
+    monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
+    service = RecordingMemory()
+    book = MemoryGrantBook()
+    other_memory = uuid4()
+    with TestClient(_app(service, book)) as client:
+        create_on_update = client.put(
+            f"/internal/v1/memories/{MEMORY}",
+            headers=_headers(book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")),
+            json=_change(),
+        )
+        update_on_delete = client.request(
+            "DELETE",
+            f"/internal/v1/memories/{MEMORY}",
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_update",
+                memory_id=MEMORY,
+                expected_version=1,
+            )),
+            json=_version(),
+        )
+        wrong_memory = client.put(
+            f"/internal/v1/memories/{other_memory}",
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_update",
+                memory_id=MEMORY,
+                expected_version=1,
+            )),
+            json=_change(),
+        )
+        wrong_version = client.put(
+            f"/internal/v1/memories/{MEMORY}",
+            headers=_headers(book.issue(
+                tenant_id=TENANT,
+                actor_id=ACTOR,
+                action="memory_update",
+                memory_id=MEMORY,
+                expected_version=1,
+            )),
+            json=_change(expected_version=2),
+        )
+        user_ticket_as_tenant = client.post(
+            "/internal/v1/memories",
+            headers=_headers(book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")),
+            json=_create(scope="tenant"),
+        )
+    assert create_on_update.status_code == 401
+    assert update_on_delete.status_code == 401
+    assert wrong_memory.status_code == 401
+    assert wrong_version.status_code == 401
+    assert user_ticket_as_tenant.status_code == 401
+    assert service.calls == []
+
+
+def test_replay_and_unknown_ticket_are_rejected(monkeypatch):
+    monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
+    service = RecordingMemory()
+    book = MemoryGrantBook()
+    ticket = book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")
+    with TestClient(_app(service, book)) as client:
+        first = client.post("/internal/v1/memories", headers=_headers(ticket), json=_create())
+        second = client.post("/internal/v1/memories", headers=_headers(ticket), json=_create())
+        missing = client.post("/internal/v1/memories", headers=_headers("a" * 32), json=_create())
+    assert first.status_code == 200
+    assert second.status_code == 401
+    assert missing.status_code == 401
+    assert [call[0] for call in service.calls] == ["create"]
+
+
+def test_java_redeem_outage_fails_closed_without_calling_memory(monkeypatch):
+    monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
+    service = RecordingMemory()
+    with TestClient(_app(service, UnavailableMemoryGrants())) as client:
+        response = client.post("/internal/v1/memories", headers=_headers("b" * 32), json=_create())
+    assert response.status_code == 503
+    assert service.calls == []
+    assert "secret" not in response.text
 
 
 def test_internal_failure_does_not_leak_and_route_does_not_expire(monkeypatch, caplog):
     monkeypatch.setattr(settings, "agent_internal_token", TOKEN)
     service = RecordingMemory()
+    book = MemoryGrantBook()
     service.boom = RuntimeError("postgres://agent_app:secret@db/agent sk-live " + TOKEN + " " + BODY)
-    with TestClient(_app(service)) as client:
-        response = client.post("/internal/v1/memories", headers=_headers(), json=_create())
+    with TestClient(_app(service, book)) as client:
+        response = client.post(
+            "/internal/v1/memories",
+            headers=_headers(book.issue(tenant_id=TENANT, actor_id=ACTOR, action="memory_create_user", scope="user")),
+            json=_create(),
+        )
     assert response.status_code == 500
     assert response.json()["message"] == "服务内部错误"
     assert "secret" not in response.text
@@ -330,6 +518,8 @@ def test_internal_failure_does_not_leak_and_route_does_not_expire(monkeypatch, c
     assert "expire_due" not in source
     assert "MemoryAccessContext(" not in source
     assert "for_trusted_caller" in source
+    assert "TrustedCaller" not in source
+    assert "_query_context" not in source
     assert "execute(" not in source
     assert "checkpoint" not in source
     assert "agent_conversation" not in source
@@ -345,71 +535,87 @@ def test_internal_failure_does_not_leak_and_route_does_not_expire(monkeypatch, c
     assert not any(path.startswith("/api/") and "memor" in path for path in mounted)
 
 
-def _app(service: RecordingMemory) -> FastAPI:
+def test_redeem_parses_only_the_java_claim(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-Memory-Ticket"] == "ticket-value-not-logged-0123456789"
+        assert "tenant_id" not in str(request.url)
+        return httpx.Response(200, json={"data": {
+            "tenantId": str(TENANT),
+            "actorId": str(ACTOR),
+            "action": "memory_get",
+            "scope": None,
+            "allowTenantRead": False,
+            "allowTenantWrite": False,
+            "memoryId": str(MEMORY),
+            "expectedVersion": None,
+        }})
+
+    client = JavaBackendClient("http://java.test", TOKEN, transport=httpx.MockTransport(handler))
+    grant = client.redeem_memory_ticket("ticket-value-not-logged-0123456789")
+    assert grant.tenant_id == TENANT
+    assert grant.actor_id == ACTOR
+    assert grant.memory_id == MEMORY
+    assert grant.allow_tenant_write is False
+    client.close()
+
+    def bad(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {
+            "tenantId": str(TENANT),
+            "actorId": str(OTHER),
+            "action": "memory_create_user",
+            "scope": "user",
+            "allowTenantRead": False,
+            "allowTenantWrite": True,
+            "memoryId": None,
+            "expectedVersion": None,
+        }})
+
+    widened = JavaBackendClient("http://java.test", TOKEN, transport=httpx.MockTransport(bad))
+    try:
+        widened.redeem_memory_ticket("ticket-value-not-logged-0123456789")
+    except JavaBackendError as exc:
+        assert exc.code == "unauthorized"
+    else:
+        raise AssertionError("widened grant")
+    widened.close()
+
+
+def _app(service: RecordingMemory, grants: object) -> FastAPI:
     app = FastAPI()
     install_exception_handlers(app)
     app.include_router(router, prefix="/internal/v1")
     app.state.memory = service
+    app.state.memory_grants = grants
     return app
 
 
-def _headers() -> dict[str, str]:
-    return {"X-Agent-Token": TOKEN}
-
-
-def _caller(read: bool, write: bool, actor: UUID = ACTOR) -> dict[str, object]:
-    return {
-        "tenant_id": str(TENANT),
-        "actor_id": str(actor),
-        "allow_tenant_read": read,
-        "allow_tenant_write": write,
-    }
+def _headers(ticket: str | None = None) -> dict[str, str]:
+    headers = {"X-Agent-Token": TOKEN}
+    if ticket is not None:
+        headers["X-Memory-Ticket"] = ticket
+    return headers
 
 
 def _create(**overrides: object) -> dict[str, object]:
-    read = overrides.pop("allow_tenant_read", False)
-    write = overrides.pop("allow_tenant_write", False)
-    actor = overrides.pop("actor", ACTOR)
     body: dict[str, object] = {
-        "caller": _caller(bool(read) if isinstance(read, bool) else read, bool(write) if isinstance(write, bool) else write, actor),
         "scope": "user",
         "memory_type": "preference",
         "content": BODY,
     }
-    if not isinstance(read, bool) or not isinstance(write, bool):
-        body["caller"] = {
-            "tenant_id": str(TENANT),
-            "actor_id": str(actor),
-            "allow_tenant_read": read,
-            "allow_tenant_write": write,
-        }
     body.update(overrides)
     return body
 
 
 def _change(**overrides: object) -> dict[str, object]:
-    write = overrides.pop("allow_tenant_write", False)
     version = overrides.pop("expected_version", 1)
     return {
-        "caller": _caller(False, bool(write)),
         "expected_version": version,
         "content": overrides.get("content", "改成列表"),
     }
 
 
 def _version(**overrides: object) -> dict[str, object]:
-    write = overrides.pop("allow_tenant_write", False)
-    version = overrides.pop("expected_version", 1)
-    return {"caller": _caller(False, bool(write)), "expected_version": version}
-
-
-def _params(read: bool, write: bool, actor: UUID = ACTOR) -> dict[str, str]:
-    return {
-        "tenant_id": str(TENANT),
-        "actor_id": str(actor),
-        "allow_tenant_read": "true" if read else "false",
-        "allow_tenant_write": "true" if write else "false",
-    }
+    return {"expected_version": overrides.get("expected_version", 1)}
 
 
 def _record(**overrides: object) -> MemoryRecord:

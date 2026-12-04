@@ -29,6 +29,7 @@ from app.persistence.redis_client import build_redis_client
 from app.persistence.redis_thread_lock import LockAcquired, LockOwnershipLost, RedisThreadLock
 from app.persistence.thread_fence import FenceContextError, ThreadFenceStore
 from psycopg_pool import ConnectionPool
+from app.persistence.db_budget import open_request_budget
 
 DOC = UUID("00000000-0000-4000-8000-0000000000d7")
 CHUNK = UUID("00000000-0000-4000-8000-0000000000c7")
@@ -505,7 +506,9 @@ def _outcome(bundle: Bundle, outcome, *, calls: int) -> dict:
 
 def _guard(result, env: dict[str, str], body) -> None:
     try:
-        body()
+        # 子进程直接读写检查点时也必须在请求预算内，和生产入口一致；服务入口会自己再开一个预算。
+        with open_request_budget(f"mp-worker-{os.getpid()}", budget_ms=30_000, statement_cap_ms=10_000):
+            body()
     except BaseException as exc:
         message = str(exc)
         for secret in (env.get("AGENT_APP_PASSWORD", ""), env.get("REDIS_PASSWORD", "")):

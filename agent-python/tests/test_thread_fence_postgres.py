@@ -2,6 +2,7 @@ import threading
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from integration_env import load_integration_env
 import pytest
 from psycopg import Connection, OperationalError
 from psycopg.errors import InsufficientPrivilege
@@ -302,14 +303,4 @@ def _connect(env: dict[str, str], user: str, password: str) -> Connection:
 
 
 def _root_env() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[2] / ".env"
-    if not path.is_file():
-        return {}
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
-    return values
+    return load_integration_env()

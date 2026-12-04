@@ -26,7 +26,9 @@ export default function MainLayout() {
   const location = useLocation();
   const collapsed = useAppStore((state) => state.sidebarCollapsed);
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
-  const selectedKey = menuItems.some((item) => item.key === location.pathname) ? location.pathname : '';
+  const selectedKey =
+    menuItems.find((item) => location.pathname === item.key || location.pathname.startsWith(`${item.key}/`))?.key ??
+    '';
 
   return (
     <Layout style={{ minHeight: '100%' }}>

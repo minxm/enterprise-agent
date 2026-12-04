@@ -34,6 +34,7 @@ token the service registered for this run. The token is not a fence value.
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -56,6 +57,7 @@ from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from psycopg import Cursor
 from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
 from app.persistence.fence_context import (
     EXECUTION_TOKEN_KEY,
@@ -65,9 +67,20 @@ from app.persistence.fence_context import (
     scoped_tenant,
     tenant_scope,
 )
+from app.persistence.db_budget import (
+    Budgeted,
+    DbBudgetExhausted,
+    DbBudgetUnavailable,
+    budget_for_execution,
+    clamp_checkout_seconds,
+    current_request_budget,
+)
+from app.persistence.sql_budget import controlled_statement_sleep
 from app.persistence.thread_fence import FenceContextError, FenceStoreError
 
 SUPPORTED_CHECKPOINT_POSTGRES = "3.2.0"
+_LOCK_WAIT_CAP_SECONDS = 10.0
+logger = logging.getLogger(__name__)
 
 _FENCE_TOUCH = """
 update agent.thread_run
@@ -76,6 +89,10 @@ where tenant_id = %s
   and thread_id = %s
   and fence = %s
 """
+
+
+class CheckpointWriteStopped(Exception):
+    """A failed checkpoint transaction closed later writes for this run."""
 
 
 class FencingViolation(Exception):
@@ -98,6 +115,9 @@ class FencedPostgresSaver(PostgresSaver):
                 f"当前是 {installed}"
             )
         super().__init__(*args, **kwargs)
+        # 记录每个 (tenant, thread, fence) 首次失败的原因。后续写入仍然被拒绝，
+        # 但如果首次失败是 fence 失效，后续写入也要报告 fence 失效，而不是笼统的“停止写入”。
+        self._failed_writes: dict[tuple[str, str, int], BaseException] = {}
 
     def put(
         self,
@@ -136,7 +156,7 @@ class FencedPostgresSaver(PostgresSaver):
                 pass
             else:
                 blob_values[key] = copy["channel_values"].pop(key)
-        with self._fenced_transaction(context) as cursor:
+        with budget_for_execution(config), self._fenced_transaction(context) as cursor:
             self._write_checkpoint(
                 cursor,
                 thread_id,
@@ -169,7 +189,7 @@ class FencedPostgresSaver(PostgresSaver):
             if all(write[0] in WRITES_IDX_MAP for write in writes)
             else self.INSERT_CHECKPOINT_WRITES_SQL
         )
-        with self._fenced_transaction(context) as cursor:
+        with budget_for_execution(config), self._fenced_transaction(context) as cursor:
             self._write_pending(cursor, query, config, writes, task_id, task_path)
 
     def get_tuple(self, config: RunnableConfig):
@@ -189,7 +209,7 @@ class FencedPostgresSaver(PostgresSaver):
         else:
             args = (thread_id, checkpoint_ns)
             where = "WHERE thread_id = %s AND checkpoint_ns = %s ORDER BY checkpoint_id DESC LIMIT 1"
-        with tenant_scope(tenant):
+        with tenant_scope(tenant), budget_for_execution(config):
             with self._cursor() as cur:
                 cur.execute(self.SELECT_SQL + where, args)
                 value = cur.fetchone()
@@ -233,7 +253,7 @@ class FencedPostgresSaver(PostgresSaver):
         if limit is not None:
             query += " LIMIT %s"
             params.append(int(limit))
-        with tenant_scope(tenant):
+        with tenant_scope(tenant), budget_for_execution(config):
             with self._cursor() as cur:
                 cur.execute(query, params)
                 values = cur.fetchall()
@@ -343,13 +363,67 @@ class FencedPostgresSaver(PostgresSaver):
             ),
         )
 
+    def _write_key(self, context: FenceContext) -> tuple[str, str, int]:
+        return (str(context.tenant_id), context.thread_id, context.fence)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the process-wide saver lock, but never wait past the request deadline."""
+        budget = current_request_budget()
+        if budget is None:
+            with self.lock:
+                yield
+            return
+        wait = clamp_checkout_seconds(_LOCK_WAIT_CAP_SECONDS, "checkpoint_lock")
+        if not self.lock.acquire(timeout=wait):
+            budget.check_wall("checkpoint_lock", minimum_ms=_LOCK_WAIT_CAP_SECONDS * 1000)
+            raise DbBudgetExhausted("等待检查点锁超时")
+        try:
+            yield
+        finally:
+            self.lock.release()
+
+    @contextmanager
+    def _checkout(self) -> Iterator[Any]:
+        """Borrow a pooled connection with a wait bounded by the request deadline."""
+        pool = self.conn
+        if isinstance(pool, ConnectionPool) and current_request_budget() is not None:  # fakes use get_connection
+            wait = clamp_checkout_seconds(float(pool.timeout), "checkpoint_pool")
+            with pool.connection(timeout=wait) as connection:
+                yield connection
+            return
+        with get_connection(pool) as connection:
+            yield connection
+
     @contextmanager
     def _fenced_transaction(self, context: FenceContext) -> Iterator[Cursor[DictRow]]:
-        with self.lock, get_connection(self.conn) as connection:
+        key = self._write_key(context)
+        with self._locked(), self._checkout() as connection:
+            if key in self._failed_writes:
+                logger.error(
+                    "checkpoint write stopped tenant=%s thread=%s fence=%s",
+                    context.tenant_id,
+                    context.thread_id,
+                    context.fence,
+                )
+                if isinstance(self._failed_writes[key], FencingViolation):
+                    raise FencingViolation("fence 已失效")
+                raise CheckpointWriteStopped("checkpoint 写入已失败，停止后续写入")
             with connection.transaction():
-                with connection.cursor(binary=True, row_factory=dict_row) as cursor:
-                    _require_current_fence(cursor, context)
-                    yield cursor
+                with connection.cursor(binary=True, row_factory=dict_row) as raw:
+                    cursor = Budgeted(raw, "checkpoint_write", required=True)
+                    try:
+                        _require_current_fence(cursor, context)  # type: ignore[arg-type]
+                        controlled_statement_sleep(cursor, "DAY101_CHECKPOINT_SLEEP_SECONDS")
+                        yield cursor  # type: ignore[misc]
+                    except Exception as exc:
+                        self._failed_writes.setdefault(key, exc)
+                        sqlstate = getattr(exc, "sqlstate", None)
+                        if sqlstate:
+                            logger.error("checkpoint 事务失败 sqlstate=%s", sqlstate)
+                        if isinstance(exc, (DbBudgetExhausted, DbBudgetUnavailable, CheckpointWriteStopped)):
+                            raise
+                        raise
 
     @contextmanager
     def _cursor(self, *, pipeline: bool = False) -> Iterator[Cursor[DictRow]]:
@@ -361,13 +435,14 @@ class FencedPostgresSaver(PostgresSaver):
         if pipeline:
             raise FenceContextError("不能以 pipeline 绕过租户事务")
         tenant = resolve_checkpoint_tenant()
-        with self.lock, get_connection(self.conn) as connection:
+        with self._locked(), self._checkout() as connection:
             with connection.transaction():
-                with connection.cursor(binary=True, row_factory=dict_row) as cursor:
+                with connection.cursor(binary=True, row_factory=dict_row) as raw:
+                    cursor = Budgeted(raw, "checkpoint_read")
                     if getattr(cursor, "connection", None) is None:
                         cursor.connection = connection
-                    _bind_tenant(cursor, tenant)
-                    yield cursor
+                    _bind_tenant(cursor, tenant)  # type: ignore[arg-type]
+                    yield cursor  # type: ignore[misc]
 
 
 def _require_same_thread(context: FenceContext, thread_id: object) -> None:

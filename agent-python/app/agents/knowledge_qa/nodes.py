@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from uuid import UUID
 
 from langgraph.config import get_stream_writer
@@ -15,7 +16,14 @@ from langgraph.config import get_stream_writer
 from app.agents.knowledge_qa.events import degradation_category
 from app.agents.knowledge_qa.intent import classify_intent
 from app.agents.knowledge_qa.rag_call import ask_rag
-from app.agents.knowledge_qa.run_context import current_memories
+from app.persistence.db_budget import (
+    DbBudgetExhausted,
+    DbBudgetUnavailable,
+    bind_budget,
+    current_request_budget,
+    reset_budget,
+)
+from app.agents.knowledge_qa.run_context import RunContext, current_memories
 from app.agents.knowledge_qa.state import MAX_CONVERSATION_TURNS
 from app.core.request_context import current_request_id
 from app.knowledge.prompts import INSUFFICIENT_KNOWLEDGE
@@ -65,6 +73,37 @@ def route_intent(state: dict[str, object]) -> dict[str, object]:
 
 
 def knowledge_qa(state: dict[str, object], *, rag_service: object) -> dict[str, object]:
+    thread_id = threading.get_ident()
+    from langgraph.runtime import get_runtime
+
+    token = None
+    try:
+        try:
+            runtime = get_runtime(RunContext)
+        except Exception:
+            runtime = None
+        context = getattr(runtime, "context", None)
+        budget = context.db_budget if type(context) is RunContext else None
+        if budget is not None:
+            active = current_request_budget()
+            same = active is budget
+            token = bind_budget(budget)
+            logger.info(
+                "db budget node thread=%s token=%s copied=%s",
+                thread_id,
+                budget.token,
+                same,
+            )
+        return _run_knowledge_qa(state, rag_service=rag_service)
+    except (DbBudgetExhausted, DbBudgetUnavailable):
+        raise
+    finally:
+        if token is not None:
+            reset_budget(token)
+        logger.info("knowledge qa node returned thread=%s", thread_id)
+
+
+def _run_knowledge_qa(state: dict[str, object], *, rag_service: object) -> dict[str, object]:
     try:
         result = ask_rag(
             rag_service,
@@ -74,6 +113,8 @@ def knowledge_qa(state: dict[str, object], *, rag_service: object) -> dict[str, 
             strategy=str(state["retrieval_strategy"]),
             memories=current_memories(),
         )
+    except (DbBudgetExhausted, DbBudgetUnavailable):
+        raise
     except Exception as exc:
         logger.warning(
             "知识问答节点失败 requestId=%s error=%s",

@@ -16,6 +16,18 @@ logging:
   pattern:
     correlation: "[%X{requestId:-}] "
 
+enterprise:
+  memory:
+    authorization-mode: ${ENTERPRISE_MEMORY_AUTHORIZATION_MODE:legacy}
+  authorization:
+    datasource:
+      url: ${ENTERPRISE_AUTH_DB_URL:}
+      username: ${ENTERPRISE_AUTH_DB_USERNAME:}
+      password: ${ENTERPRISE_AUTH_DB_PASSWORD:}
+      maximum-pool-size: ${ENTERPRISE_AUTH_DB_POOL_SIZE:2}
+      connection-timeout-ms: ${ENTERPRISE_AUTH_DB_CONNECTION_TIMEOUT_MS:3000}
+    schema: ${ENTERPRISE_AUTH_DB_SCHEMA:}
+
 agent:
   service:
     base-url: http://localhost:8000
@@ -24,5 +36,7 @@ agent:
     read-timeout: 5s
     knowledge-qa-path: /internal/v1/knowledge-qa/stream
     knowledge-qa-history-path: /internal/v1/knowledge-qa/conversations/{conversationId}/messages
+    knowledge-ingestion-path: /internal/v1/knowledge/ingestions
+    knowledge-ingestion-status-path: /internal/v1/knowledge/ingestions/{fileId}
     stream-read-timeout: 60s
     internal-token: ${AGENT_INTERNAL_TOKEN:}

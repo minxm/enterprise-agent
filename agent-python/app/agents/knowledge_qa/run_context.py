@@ -11,13 +11,18 @@ The context intentionally has no tenant, actor, permission, token, or ticket.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from langgraph.runtime import get_runtime
+
+if TYPE_CHECKING:
+    from app.persistence.db_budget import RequestDbBudget
 
 
 @dataclass(frozen=True)
 class RunContext:
     memories: tuple[str, ...] = ()
+    db_budget: "RequestDbBudget | None" = None
 
 
 def current_memories() -> tuple[str, ...]:

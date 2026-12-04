@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from integration_env import load_integration_env
 import pytest
 from psycopg import OperationalError
 
@@ -423,14 +424,14 @@ def _settings(env: dict[str, str]) -> Settings:
 
 
 def _root_env() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[2] / ".env"
-    if not path.is_file():
-        return {}
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
-    return values
+    return load_integration_env()
+
+
+@pytest.fixture(autouse=True)
+def _database_budget():
+    # Day102 起，检查点读写必须在请求预算内进行，缺预算会失败关闭。
+    # 这里和生产入口一样先打开预算，再走真实 PostgreSQL，不放宽 FencedPostgresSaver 的要求。
+    from app.persistence.db_budget import open_request_budget
+
+    with open_request_budget("integration-checkpoint", budget_ms=10_000, statement_cap_ms=10_000):
+        yield

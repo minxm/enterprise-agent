@@ -1,4 +1,6 @@
 enterprise:
+  memory:
+    authorization-mode: ${ENTERPRISE_MEMORY_AUTHORIZATION_MODE:legacy}
   auth:
     secret: ${JWT_SECRET}
     issuer: ${JWT_ISSUER:enterprise-agent}

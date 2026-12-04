@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from integration_env import load_integration_env
 import pytest
 from psycopg import Connection, OperationalError
 from psycopg.errors import InsufficientPrivilege
@@ -302,6 +303,15 @@ def rls_db():
     if historical:
         database.historical_thread = historical[0][0]
         database.historical_tenant = UUID(database.historical_thread.split(":")[1])
+    else:
+        # 隔离库是全新的，没有之前留下的检查点。先用正常写入路径放一条，
+        # 它在本模块其他用例运行之前就已存在，等价于“历史数据”，之后只用自己的租户读取。
+        from app.persistence.db_budget import open_request_budget
+
+        with open_request_budget("integration-historical-seed", budget_ms=10_000, statement_cap_ms=10_000):
+            seeded = _write(database, "historical-seed")
+        database.historical_thread = seeded.thread_id
+        database.historical_tenant = seeded.tenant
     try:
         yield database
     finally:
@@ -433,13 +443,14 @@ def _settings(env: dict[str, str]) -> Settings:
 
 
 def _root_env() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[2] / ".env"
-    values: dict[str, str] = {}
-    if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+    return load_integration_env()
+
+
+@pytest.fixture(autouse=True)
+def _database_budget():
+    # Day102 起，检查点读写必须在请求预算内进行，缺预算会失败关闭。
+    # 这里和生产入口一样先打开预算，再走真实 PostgreSQL，不放宽 FencedPostgresSaver 的要求。
+    from app.persistence.db_budget import open_request_budget
+
+    with open_request_budget("integration-checkpoint", budget_ms=10_000, statement_cap_ms=10_000):
+        yield

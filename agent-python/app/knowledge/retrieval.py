@@ -71,7 +71,10 @@ class VectorRetriever:
             similarity_threshold=threshold,
             top_k=limit,
         )
-        with tenant_transaction(self._pool, str(tenant)) as connection:
+        with tenant_transaction(self._pool, str(tenant), phase="vector_search") as connection:
+            from app.persistence.sql_budget import controlled_statement_sleep
+
+            controlled_statement_sleep(connection, "DAY101_RETRIEVAL_SLEEP_SECONDS")
             rows = connection.execute(statement, parameters).fetchall()
         return [_hit_from_row(row) for row in rows]
 

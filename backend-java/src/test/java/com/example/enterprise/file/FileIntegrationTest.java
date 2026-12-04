@@ -19,12 +19,15 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -190,6 +193,27 @@ class FileIntegrationTest {
     }
 
     @Test
+    void uploadsDocxWhenThePackageContainsDocumentXml() throws Exception {
+        Account account = account("files-docx", "ada");
+        String token = login(account, PASSWORD);
+        byte[] docx = docx();
+
+        MvcResult uploaded = mockMvc.perform(multipart("/api/v1/files/upload")
+                        .file(new MockMultipartFile("file", "条款.docx", "application/octet-stream", docx))
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.extension").value("docx"))
+                .andExpect(jsonPath("$.data.status").value("ready"))
+                .andExpect(jsonPath("$.data.byteSize").value(docx.length))
+                .andReturn();
+        String fileId = com.jayway.jsonpath.JsonPath.read(uploaded.getResponse().getContentAsString(), "$.data.id");
+        String objectKey = objectKey(account.tenant().id(), UUID.fromString(fileId));
+        objects.add(objectKey);
+        assertEquals(true, storage.exists(properties.getBucket(), objectKey));
+        assertFalse(uploaded.getResponse().getContentAsString().contains("objectKey"));
+    }
+
+    @Test
     void otherTenantCannotReadOrDeleteTheFile() throws Exception {
         Account owner = account("files-owner", "ada");
         Account other = account("files-other", "ada");
@@ -218,6 +242,19 @@ class FileIntegrationTest {
         mockMvc.perform(get("/api/v1/files").header("Authorization", "Bearer " + otherToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(0));
+        TenantContext.set(owner.tenant().id());
+        UserView reader = identity.createUser("noread", PASSWORD, "noread");
+        TenantContext.clear();
+        String readerToken = login(owner.tenant().code(), reader.loginName(), PASSWORD);
+        mockMvc.perform(get("/api/v1/files/" + fileId).header("Authorization", "Bearer " + readerToken))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message").value("无权查询合同"));
+        mockMvc.perform(get("/api/v1/files/" + fileId + "/download").header("Authorization", "Bearer " + readerToken))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/v1/files").header("Authorization", "Bearer " + readerToken))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(delete("/api/v1/files/" + fileId).header("Authorization", "Bearer " + readerToken))
+                .andExpect(status().isForbidden());
         mockMvc.perform(get("/api/v1/files/" + fileId).header("Authorization", "Bearer " + ownerToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.id").value(fileId));
@@ -227,15 +264,24 @@ class FileIntegrationTest {
         TenantView tenant = identity.createTenant(tenantCode, tenantCode);
         TenantContext.set(tenant.id());
         UserView user = identity.createUser(username, PASSWORD, username);
+        jdbc.queryForObject("select set_config('app.tenant_id', ?, true)", String.class, tenant.id().toString());
+        UUID roleId = jdbc.queryForObject(
+                "select id from business.role where tenant_id = ? and code = ?",
+                UUID.class, tenant.id(), "contract_manager");
+        identity.assignRole(user.id(), roleId);
         TenantContext.clear();
         return new Account(tenant, user);
     }
 
     private String login(Account account, String password) throws Exception {
+        return login(account.tenant().code(), account.user().loginName(), password);
+    }
+
+    private String login(String tenantCode, String username, String password) throws Exception {
         String body = mockMvc.perform(post("/api/auth/login")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"tenantCode\":\"" + account.tenant().code()
-                                + "\",\"username\":\"" + account.user().loginName()
+                        .content("{\"tenantCode\":\"" + tenantCode
+                                + "\",\"username\":\"" + username
                                 + "\",\"password\":\"" + password + "\"}"))
                 .andExpect(status().isOk())
                 .andReturn()
@@ -247,6 +293,16 @@ class FileIntegrationTest {
     private String objectKey(UUID tenantId, UUID fileId) {
         jdbc.queryForObject("select set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
         return jdbc.queryForObject("select object_key from business.stored_file where id = ?", String.class, fileId);
+    }
+
+    private static byte[] docx() throws Exception {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(output)) {
+            zip.putNextEntry(new ZipEntry("word/document.xml"));
+            zip.write("<w:document>合同正文</w:document>".getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
+        return output.toByteArray();
     }
 
     private record Account(TenantView tenant, UserView user) {

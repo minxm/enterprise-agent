@@ -1,11 +1,22 @@
 import asyncio
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+import psycopg
 from psycopg import Connection, OperationalError
 from psycopg_pool import ConnectionPool
 
 from app.core.config import Settings
+from app.persistence.authorization_transaction import (
+    FailClosedConnection,
+    release_authorization_failure,
+)
+from app.persistence.connection_identity import configure_application_name
+from app.persistence.db_budget import budgeted, clamp_checkout_seconds, current_request_budget
+from app.persistence.sql_budget import SessionBudget, read_session_budget, verify_pooled_session
+
+logger = logging.getLogger(__name__)
 
 
 def build_conninfo(host: str, port: int, database: str, user: str, password: str) -> str:
@@ -48,27 +59,59 @@ class PostgresResources:
 
     psycopg's async connections reject the Windows Proactor event loop, which
     uvicorn uses by default. Blocking calls run in a worker thread.
+
+    application_name is an operations label set in the connection startup
+    parameters. It is not used for RLS, Grant consumption, or role checks.
     """
 
-    def __init__(self, conninfo: str, secret: str = "") -> None:
+    def __init__(
+        self,
+        conninfo: str,
+        secret: str = "",
+        application_name: str | None = None,
+        budget: SessionBudget | None = None,
+    ) -> None:
         self.conninfo = conninfo
         self.secret = secret
+        self.application_name = application_name
+        self.budget = budget or SessionBudget(10_000, 3_000, 10_000)
         self.pool: ConnectionPool | None = None
 
     async def open(self) -> None:
         def _open() -> ConnectionPool:
+            kwargs: dict[str, str] = {"options": self.budget.options()}
+            if self.application_name:
+                kwargs["application_name"] = self.application_name
+            budget = self.budget
+
+            def configure(connection: Connection) -> None:
+                if self.application_name:
+                    configure_application_name(connection, self.application_name)
+                verify_pooled_session(connection, budget)
+
             pool = ConnectionPool(
                 self.conninfo,
+                connection_class=FailClosedConnection,
+                reset=release_authorization_failure,
+                check=configure,
                 min_size=1,
                 max_size=4,
                 timeout=3,
                 open=False,
-                kwargs={"options": "-c search_path=agent"},
+                kwargs=kwargs,
+                configure=configure,
             )
             try:
                 pool.open(wait=True, timeout=5)
                 with pool.connection() as connection:
                     reject_superuser(connection)
+                    observed = read_session_budget(connection)
+                logger.info(
+                    "数据库会话时限 pool=agent statement_timeout_ms=%s lock_timeout_ms=%s idle_in_transaction_timeout_ms=%s",
+                    observed[0],
+                    observed[1],
+                    observed[2],
+                )
             except Exception:
                 pool.close()
                 raise
@@ -137,6 +180,14 @@ def read_probe(connection: Connection) -> dict[str, object]:
     }
 
 
+def _checkout(pool: ConnectionPool, phase: str):  # type: ignore[no-untyped-def]
+    """Borrow a connection. Inside a request the wait is the pool default cut to the deadline."""
+    default = getattr(pool, "timeout", None)
+    if current_request_budget() is None or not isinstance(default, (int, float)):
+        return pool.connection()
+    return pool.connection(timeout=clamp_checkout_seconds(float(default), f"pool_{phase}"))
+
+
 @contextmanager
 def memory_transaction(
     pool: ConnectionPool,
@@ -145,12 +196,18 @@ def memory_transaction(
     actor_id: str,
     allow_tenant_read: bool,
     allow_tenant_write: bool,
+    phase: str = "memory",
 ) -> Iterator[Connection]:
     """Bind an already validated memory context for one transaction.
 
     The four settings are transaction-local. They tell RLS which rows to
     show. They do not authenticate the caller. The pool commits on success
     and rolls back when the block raises, which clears the settings.
+
+    A failed consume_grant, consume_run_grant, or consume_expire_grant on
+    this checkout rejects later statements and commit. Rolling back a
+    savepoint does not clear that failure. The pool clears it only when the
+    connection is returned.
     """
     if not isinstance(tenant_id, str) or not tenant_id:
         raise RuntimeError("tenant_id 不能为空")
@@ -160,8 +217,8 @@ def memory_transaction(
         raise RuntimeError("租户记忆授权必须是布尔值")
     read_flag = "on" if allow_tenant_read else "off"
     write_flag = "on" if allow_tenant_write else "off"
-    with pool.connection() as connection:
-        with connection.cursor() as cursor:
+    with _checkout(pool, phase) as raw:
+        with raw.cursor() as cursor:
             cursor.execute(
                 """
                 select
@@ -185,11 +242,11 @@ def memory_transaction(
             observed = cursor.fetchone()
         if observed != (tenant_id, actor_id, read_flag, write_flag):
             raise RuntimeError("访问上下文未能写入事务")
-        yield connection
+        yield budgeted(raw, phase)  # type: ignore[misc]
 
 
 @contextmanager
-def tenant_transaction(pool: ConnectionPool, tenant_id: str) -> Iterator[Connection]:
+def tenant_transaction(pool: ConnectionPool, tenant_id: str, *, phase: str = "tenant") -> Iterator[Connection]:
     """Run one transaction as agent_app for a single tenant.
 
     The pool context commits when this block exits normally and rolls the
@@ -198,8 +255,18 @@ def tenant_transaction(pool: ConnectionPool, tenant_id: str) -> Iterator[Connect
     """
     if not isinstance(tenant_id, str) or not tenant_id:
         raise RuntimeError("tenant_id 不能为空")
-    with pool.connection() as connection:
-        with connection.cursor() as cursor:
+    with _checkout(pool, phase) as raw:
+        with raw.cursor() as cursor:
             cursor.execute("select set_config('app.tenant_id', %s, true)", (tenant_id,))
             cursor.fetchone()
-        yield connection
+        connection = budgeted(raw, phase)
+        try:
+            yield connection  # type: ignore[misc]
+        except psycopg.Error as exc:
+            logger.error(
+                "业务事务失败 sqlstate=%s closed=%s tx=%s",
+                exc.sqlstate,
+                connection.closed,
+                int(connection.pgconn.transaction_status),
+            )
+            raise

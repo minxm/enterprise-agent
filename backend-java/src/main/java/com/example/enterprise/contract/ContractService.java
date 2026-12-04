@@ -81,6 +81,7 @@ public class ContractService {
     @Transactional
     public ContractView get(AuthenticatedUser user, UUID contractId) {
         UUID tenantId = openTenant(user);
+        requireRead(user);
         ContractRow row = requireContract(tenantId, contractId);
         return ContractRepository.toView(row, contracts.listFiles(tenantId, contractId));
     }
@@ -104,6 +105,7 @@ public class ContractService {
             throw new ContractException(HttpStatus.BAD_REQUEST, "请求参数不合法");
         }
         UUID tenantId = openTenant(user);
+        requireRead(user);
         ContractQuery query = new ContractQuery(
                 tenantId,
                 blankToNull(contractNo),
@@ -170,6 +172,7 @@ public class ContractService {
     @Transactional
     public List<ContractFileView> listFiles(AuthenticatedUser user, UUID contractId) {
         UUID tenantId = openTenant(user);
+        requireRead(user);
         requireContract(tenantId, contractId);
         return contracts.listFiles(tenantId, contractId);
     }
@@ -203,6 +206,7 @@ public class ContractService {
     @Transactional
     public ContractVersionView currentVersion(AuthenticatedUser user, UUID contractId) {
         UUID tenantId = openTenant(user);
+        requireRead(user);
         requireContract(tenantId, contractId);
         return contracts.findCurrentVersion(tenantId, contractId)
                 .orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND, "当前版本不存在"));
@@ -211,6 +215,7 @@ public class ContractService {
     @Transactional
     public List<ContractVersionView> listVersions(AuthenticatedUser user, UUID contractId) {
         UUID tenantId = openTenant(user);
+        requireRead(user);
         requireContract(tenantId, contractId);
         return contracts.listVersions(tenantId, contractId);
     }
@@ -218,6 +223,7 @@ public class ContractService {
     @Transactional
     public ContractVersionView getVersion(AuthenticatedUser user, UUID contractId, UUID versionId) {
         UUID tenantId = openTenant(user);
+        requireRead(user);
         requireContract(tenantId, contractId);
         return requireVersion(tenantId, contractId, versionId);
     }
@@ -239,6 +245,12 @@ public class ContractService {
     private ContractVersionView requireVersion(UUID tenantId, UUID contractId, UUID versionId) {
         return contracts.findVersion(tenantId, contractId, versionId)
                 .orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND, "版本不存在"));
+    }
+
+    private void requireRead(AuthenticatedUser user) {
+        if (!identity.hasPermission(user.userId(), "contract:read")) {
+            throw new ContractException(HttpStatus.FORBIDDEN, "无权查询合同");
+        }
     }
 
     private UUID openTenant(AuthenticatedUser user) {

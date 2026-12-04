@@ -9,14 +9,14 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Atomic stand-in for the Redis commands. Production code never uses it.
  */
-final class MemoryTicketCommands implements TicketCommands {
+public final class MemoryTicketCommands implements TicketCommands {
 
     private final Clock clock;
     private final ConcurrentHashMap<String, Stored> data = new ConcurrentHashMap<>();
     private String lastKey;
     private Duration lastTtl;
 
-    MemoryTicketCommands(Clock clock) {
+    public MemoryTicketCommands(Clock clock) {
         this.clock = clock;
     }
 
@@ -47,6 +47,20 @@ final class MemoryTicketCommands implements TicketCommands {
     }
 
     @Override
+    public String get(String key) {
+        Stored stored = data.get(key);
+        if (stored == null || !clock.instant().isBefore(stored.expiresAt())) {
+            return null;
+        }
+        return stored.value();
+    }
+
+    @Override
+    public void set(String key, String value, Duration ttl) {
+        data.put(key, new Stored(value, clock.instant().plus(ttl)));
+    }
+
+    @Override
     public int size() {
         Instant now = clock.instant();
         int live = 0;
@@ -60,6 +74,11 @@ final class MemoryTicketCommands implements TicketCommands {
 
     String lastKey() {
         return lastKey;
+    }
+
+    String lastValue() {
+        Stored stored = data.get(lastKey);
+        return stored == null ? null : stored.value();
     }
 
     Duration lastTtl() {

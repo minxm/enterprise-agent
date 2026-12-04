@@ -60,7 +60,7 @@ class ThreadFenceStore:
         """Allocate the next fence and return it only after the transaction commits."""
         tenant, thread = _identity(tenant_id, thread_id)
         try:
-            with tenant_transaction(self._pool, str(tenant)) as connection:
+            with tenant_transaction(self._pool, str(tenant), phase="fence") as connection:
                 row = connection.execute(_UPSERT, (tenant, thread)).fetchone()
                 if row is None or row[0] is None:
                     raise FenceStoreError("数据库事务失败")
@@ -68,6 +68,10 @@ class ThreadFenceStore:
         except FenceError:
             raise
         except Exception as exc:
+            from app.persistence.db_budget import DbBudgetExhausted, DbBudgetUnavailable
+
+            if isinstance(exc, (DbBudgetExhausted, DbBudgetUnavailable)):
+                raise
             raise _store_error(exc) from None
         return fence
 

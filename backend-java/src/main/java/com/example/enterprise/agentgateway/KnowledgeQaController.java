@@ -75,11 +75,11 @@ public class KnowledgeQaController {
 
     @PostMapping(value = "/knowledge-qa/stream", produces = "text/event-stream")
     public void stream(@Valid @RequestBody KnowledgeQaStreamRequest request, HttpServletResponse response) {
-        AuthenticatedUser user = currentUser();
-        UUID tenantId = TenantContext.require();
-        conversations.requireOwned(tenantId, user.userId(), request.conversationId());
-        String requestId = RequestIds.current().orElseGet(RequestIds::newId);
         try {
+            AuthenticatedUser user = currentUser();
+            UUID tenantId = TenantContext.require();
+            conversations.requireOwned(tenantId, user.userId(), request.conversationId());
+            String requestId = RequestIds.current().orElseGet(RequestIds::newId);
             agentClient.writeKnowledgeQaStream(
                     tenantId,
                     user.userId(),
@@ -93,6 +93,9 @@ public class KnowledgeQaController {
         } catch (AgentServiceException exception) {
             String message = exception.getMessage() == null ? "Agent 服务不可用" : exception.getMessage();
             writeJsonFailure(response, exception.getStatus().value(), message);
+        } catch (IdentityException exception) {
+            String message = exception.getMessage() == null ? "未认证" : exception.getMessage();
+            writeJsonFailure(response, exception.status().value(), message);
         }
     }
 

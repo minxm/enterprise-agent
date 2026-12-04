@@ -29,6 +29,12 @@ public class AgentServiceProperties {
     private String knowledgeQaHistoryPath = "/internal/v1/knowledge-qa/conversations/{conversationId}/messages";
 
     @NotBlank
+    private String knowledgeIngestionPath = "/internal/v1/knowledge/ingestions";
+
+    @NotBlank
+    private String knowledgeIngestionStatusPath = "/internal/v1/knowledge/ingestions/{fileId}";
+
+    @NotBlank
     private String memoryPath = "/internal/v1/memories";
 
     @NotNull
@@ -82,6 +88,22 @@ public class AgentServiceProperties {
 
     public void setKnowledgeQaHistoryPath(String knowledgeQaHistoryPath) {
         this.knowledgeQaHistoryPath = knowledgeQaHistoryPath;
+    }
+
+    public String getKnowledgeIngestionPath() {
+        return knowledgeIngestionPath;
+    }
+
+    public void setKnowledgeIngestionPath(String knowledgeIngestionPath) {
+        this.knowledgeIngestionPath = knowledgeIngestionPath;
+    }
+
+    public String getKnowledgeIngestionStatusPath() {
+        return knowledgeIngestionStatusPath;
+    }
+
+    public void setKnowledgeIngestionStatusPath(String knowledgeIngestionStatusPath) {
+        this.knowledgeIngestionStatusPath = knowledgeIngestionStatusPath;
     }
 
     public String getMemoryPath() {

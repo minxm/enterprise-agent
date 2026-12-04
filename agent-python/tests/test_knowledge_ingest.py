@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from integration_env import load_integration_env
 import pytest
 from psycopg import Connection, OperationalError
 from psycopg.errors import DivisionByZero, ForeignKeyViolation, InsufficientPrivilege
@@ -521,17 +522,7 @@ def _settings(env: dict[str, str]) -> Settings:
 
 
 def _root_env() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[2] / ".env"
-    if not path.is_file():
-        return {}
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+    return load_integration_env()
 
 
 def _migrator(env: dict[str, str]) -> Connection:
@@ -620,7 +611,9 @@ def _delete_tenant(pool: ConnectionPool, tenant_id: UUID) -> None:
 def _assert_tenant_does_not_leak(pool: ConnectionPool) -> None:
     with pool.connection() as connection:
         row = connection.execute("select current_setting('app.tenant_id', true)").fetchone()
-    assert row[0] == ""
+    # 事务结束后租户设置被清掉。连接池里从没跑过租户事务的新连接返回 NULL，
+    # 跑过的返回空串；两种都表示没有残留租户，不应取决于池里先取到哪条连接。
+    assert row[0] in (None, "")
 
 
 def _metadata(value: object) -> dict[str, object]:

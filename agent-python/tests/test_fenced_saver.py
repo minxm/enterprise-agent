@@ -42,6 +42,8 @@ class _Cursor:
     def execute(self, statement, params=None):
         self.statements.append(statement)
         self.params.append(params)
+        if "statement_timeout" in statement:
+            return self
         if "set_config" in statement:
             self._guc = str(params[0])
             self._row = {"set_config": self._guc}
@@ -102,6 +104,14 @@ class _Pool:
 
     def connection(self):
         return self.connection_obj
+
+
+@pytest.fixture(autouse=True)
+def _database_budget():
+    from app.persistence.db_budget import open_request_budget
+
+    with open_request_budget("fenced-test", budget_ms=10_000, statement_cap_ms=10_000):
+        yield
 
 
 def _saver(cursor: _Cursor, monkeypatch) -> tuple[FencedPostgresSaver, _Connection]:

@@ -4,7 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.example.enterprise.config.AgentServiceProperties;
+import com.example.enterprise.config.MemoryAuthorizationMode;
 import com.example.enterprise.config.RestClientConfig;
+import com.example.enterprise.internal.MemoryTicketStore;
+import com.example.enterprise.internal.RecordingMemoryTickets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
@@ -26,11 +29,13 @@ class MemoryAgentClientTest {
     private static final String SECRET_BODY = "以后优先使用表格 sk-live postgres://agent_app:secret@db";
 
     private MockWebServer server;
+    private final RecordingMemoryTickets tickets = new RecordingMemoryTickets();
 
     @BeforeEach
     void setUp() throws Exception {
         server = new MockWebServer();
         server.start();
+        tickets.reset();
     }
 
     @AfterEach
@@ -50,14 +55,50 @@ class MemoryAgentClientTest {
         assertThat(created.memoryType()).isEqualTo("preference");
         assertThat(request.getPath()).isEqualTo("/internal/v1/memories");
         assertThat(request.getHeader("X-Agent-Token")).isEqualTo(TOKEN);
-        assertThat(request.getBody().readUtf8())
-                .contains("\"allow_tenant_read\":false")
-                .contains("\"allow_tenant_write\":true")
-                .contains(TENANT.toString())
-                .contains(ACTOR.toString())
+        String ticket = request.getHeader("X-Memory-Ticket");
+        assertThat(ticket).isNotBlank();
+        String body = request.getBody().readUtf8();
+        assertThat(body)
+                .doesNotContain("allow_tenant_read")
+                .doesNotContain("allow_tenant_write")
+                .doesNotContain(TENANT.toString())
+                .doesNotContain(ACTOR.toString())
                 .doesNotContain(TOKEN)
+                .doesNotContain(ticket)
                 .doesNotContain("\"source\"")
                 .doesNotContain("\"confidence\"");
+        assertThat(tickets.issuedClaim())
+                .contains("memory_create_user")
+                .contains("|user|false|false|")
+                .doesNotContain(ticket);
+        assertThat(tickets.size()).isZero();
+    }
+
+    @Test
+    void refusesTenantCreateAndTenantListBeforeCallingPython() {
+        MemoryAgentClient python = client();
+
+        assertThatThrownBy(() -> python.create(TENANT, ACTOR, true, false, "tenant", "preference", "共享", null, null))
+                .isInstanceOf(AgentServiceException.class)
+                .hasMessage("无权管理租户记忆");
+        assertThatThrownBy(() -> python.list(TENANT, ACTOR, false, false, "tenant", null, null, false))
+                .isInstanceOf(AgentServiceException.class)
+                .hasMessage("无权读取租户记忆");
+        assertThat(server.getRequestCount()).isZero();
+        assertThat(tickets.size()).isZero();
+    }
+
+    @Test
+    void doesNotCallPythonWhenTheTicketStoreIsDown() {
+        server.enqueue(json(200, view("user", "以后优先使用表格")));
+
+        assertThatThrownBy(() -> client(server.url("/").toString(), tickets.unavailable()).create(
+                TENANT, ACTOR, false, false, "user", "preference", "以后优先使用表格", null, null))
+                .isInstanceOf(AgentServiceException.class)
+                .hasMessage("Ticket 存储不可用")
+                .extracting(error -> ((AgentServiceException) error).getStatus())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(server.getRequestCount()).isZero();
     }
 
     @Test
@@ -68,6 +109,7 @@ class MemoryAgentClientTest {
         enqueueError(422);
         enqueueError(401);
         enqueueError(503);
+        enqueueError(500);
         MemoryAgentClient python = client();
 
         assertSafe(HttpStatus.CONFLICT, "记忆版本冲突",
@@ -82,6 +124,20 @@ class MemoryAgentClientTest {
                 () -> python.create(TENANT, ACTOR, false, false, "user", "preference", "以后优先使用表格", null, null));
         assertSafe(HttpStatus.SERVICE_UNAVAILABLE, "Agent 服务不可用",
                 () -> python.list(TENANT, ACTOR, false, false, "user", null, null, false));
+        assertSafe(HttpStatus.BAD_GATEWAY, "Agent 服务返回异常状态",
+                () -> python.get(TENANT, ACTOR, false, false, MEMORY));
+    }
+
+    @Test
+    void internalTicketRejectionIsAGatewayFailureAndAuthorizationDenialStaysForbidden() {
+        enqueueError(401);
+        enqueueError(403);
+        MemoryAgentClient python = client();
+
+        assertSafe(HttpStatus.BAD_GATEWAY, "Agent 服务认证失败",
+                () -> python.create(TENANT, ACTOR, false, false, "user", "preference", "以后优先使用表格", null, null));
+        assertSafe(HttpStatus.FORBIDDEN, "无权访问租户记忆",
+                () -> python.archive(TENANT, ACTOR, false, false, MEMORY, 1));
     }
 
     @Test
@@ -133,6 +189,10 @@ class MemoryAgentClientTest {
     }
 
     private MemoryAgentClient client(String baseUrl) {
+        return client(baseUrl, tickets.store());
+    }
+
+    private MemoryAgentClient client(String baseUrl, MemoryTicketStore store) {
         AgentServiceProperties properties = new AgentServiceProperties();
         properties.setBaseUrl(baseUrl);
         properties.setHealthPath("/api/v1/health");
@@ -140,6 +200,21 @@ class MemoryAgentClientTest {
         properties.setReadTimeout(Duration.ofSeconds(1));
         properties.setInternalToken(TOKEN);
         RestClient restClient = RestClientConfig.create(baseUrl, Duration.ofMillis(300), Duration.ofSeconds(1));
-        return new MemoryAgentClient(restClient, properties);
+        return new MemoryAgentClient(restClient, properties, store);
+    }
+
+    @Test
+    void grantModeRefusesToStartWithoutAWriter() {
+        AgentServiceProperties properties = new AgentServiceProperties();
+        properties.setBaseUrl("http://127.0.0.1");
+        properties.setHealthPath("/api/v1/health");
+        properties.setConnectTimeout(Duration.ofMillis(300));
+        properties.setReadTimeout(Duration.ofSeconds(1));
+        properties.setInternalToken(TOKEN);
+        RestClient restClient = RestClientConfig.create("http://127.0.0.1", Duration.ofMillis(300), Duration.ofSeconds(1));
+        assertThatThrownBy(() -> new MemoryAgentClient(
+                restClient, properties, tickets.store(), MemoryAuthorizationMode.GRANT, null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("不能回退旧授权");
     }
 }

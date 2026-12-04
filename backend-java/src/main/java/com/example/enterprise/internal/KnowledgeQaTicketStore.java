@@ -45,7 +45,12 @@ public class KnowledgeQaTicketStore {
             UUID conversationId,
             String action,
             boolean allowTenantRead,
-            Instant expiresAt) {
+            Instant expiresAt,
+            UUID memoryGrantId,
+            String memoryAction,
+            String memoryScope,
+            String callerProof,
+            String requestId) {
     }
 
     private final TicketCommands commands;
@@ -83,6 +88,46 @@ public class KnowledgeQaTicketStore {
         TicketCommands store = ready();
         Instant expiresAt = clock.instant().plus(ttl);
         String value = encode(tenantId, actorId, conversationId, action, allowTenantRead, expiresAt);
+        for (int attempt = 0; attempt < ISSUE_ATTEMPTS; attempt++) {
+            String ticket = newTicket();
+            try {
+                if (store.setIfAbsent(storageKey(ticket), value, ttl)) {
+                    return ticket;
+                }
+            } catch (DataAccessException exception) {
+                throw unavailable(exception);
+            }
+        }
+        throw unavailable("set-nx-rejected");
+    }
+
+    /**
+     * Binds one read-only memory grant to a stream ticket. History tickets stay
+     * on the v1 shape and cannot carry memory material.
+     */
+    public String issueRecall(
+            UUID tenantId,
+            UUID actorId,
+            UUID conversationId,
+            boolean allowTenantRead,
+            UUID memoryGrantId,
+            String memoryAction,
+            String memoryScope,
+            String callerProof,
+            String requestId) {
+        if (!recallMatches(allowTenantRead, memoryAction, memoryScope)
+                || memoryGrantId == null
+                || callerProof == null
+                || !callerProof.matches("[A-Za-z0-9_-]{43,128}")
+                || requestId == null
+                || !requestId.matches("[A-Za-z0-9_.:-]{1,128}")) {
+            throw new IllegalArgumentException("knowledge qa recall grant is incomplete");
+        }
+        TicketCommands store = ready();
+        Instant expiresAt = clock.instant().plus(ttl);
+        String value = encodeRecall(
+                tenantId, actorId, conversationId, allowTenantRead, expiresAt,
+                memoryGrantId, memoryAction, memoryScope, callerProof, requestId);
         for (int attempt = 0; attempt < ISSUE_ATTEMPTS; attempt++) {
             String ticket = newTicket();
             try {
@@ -135,15 +180,67 @@ public class KnowledgeQaTicketStore {
                 + allowTenantRead + "|" + expiresAt.toEpochMilli();
     }
 
+    static String encodeRecall(
+            UUID tenantId,
+            UUID actorId,
+            UUID conversationId,
+            boolean allowTenantRead,
+            Instant expiresAt,
+            UUID memoryGrantId,
+            String memoryAction,
+            String memoryScope,
+            String callerProof,
+            String requestId) {
+        String scopeToken = memoryScope == null ? "-" : memoryScope;
+        return "v2|" + tenantId + "|" + actorId + "|" + conversationId + "|knowledge_qa_stream|"
+                + allowTenantRead + "|" + expiresAt.toEpochMilli() + "|" + memoryGrantId + "|"
+                + memoryAction + "|" + scopeToken + "|" + callerProof + "|" + requestId;
+    }
+
+    static boolean recallMatches(boolean allowTenantRead, String memoryAction, String memoryScope) {
+        if ("memory_list_user".equals(memoryAction)) {
+            return !allowTenantRead && "user".equals(memoryScope);
+        }
+        if ("memory_list_visible".equals(memoryAction)) {
+            return allowTenantRead && memoryScope == null;
+        }
+        return false;
+    }
+
     static Optional<Claim> parse(String stored, Instant now) {
         if (stored == null || stored.isBlank()) {
             return Optional.empty();
         }
         String[] parts = stored.split("\\|", -1);
-        if (parts.length != 7 || !"v1".equals(parts[0]) || !ACTIONS.contains(parts[4])) {
-            return Optional.empty();
+        if (parts.length == 7 && "v1".equals(parts[0])) {
+            return parseIdentity(parts, now, null, null, null, null, null);
         }
-        if (!"true".equals(parts[5]) && !"false".equals(parts[5])) {
+        if (parts.length == 12 && "v2".equals(parts[0]) && ACTION_STREAM.equals(parts[4])) {
+            String scope = "-".equals(parts[9]) ? null : parts[9];
+            if (!recallMatches("true".equals(parts[5]), parts[8], scope)
+                    || !parts[10].matches("[A-Za-z0-9_-]{43,128}")
+                    || !parts[11].matches("[A-Za-z0-9_.:-]{1,128}")) {
+                return Optional.empty();
+            }
+            try {
+                return parseIdentity(
+                        parts, now, UUID.fromString(parts[7]), parts[8], scope, parts[10], parts[11]);
+            } catch (IllegalArgumentException exception) {
+                return Optional.empty();
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<Claim> parseIdentity(
+            String[] parts,
+            Instant now,
+            UUID memoryGrantId,
+            String memoryAction,
+            String memoryScope,
+            String callerProof,
+            String requestId) {
+        if (!ACTIONS.contains(parts[4]) || (!"true".equals(parts[5]) && !"false".equals(parts[5]))) {
             return Optional.empty();
         }
         try {
@@ -157,7 +254,12 @@ public class KnowledgeQaTicketStore {
                     UUID.fromString(parts[3]),
                     parts[4],
                     "true".equals(parts[5]),
-                    expiresAt));
+                    expiresAt,
+                    memoryGrantId,
+                    memoryAction,
+                    memoryScope,
+                    callerProof,
+                    requestId));
         } catch (IllegalArgumentException exception) {
             return Optional.empty();
         }

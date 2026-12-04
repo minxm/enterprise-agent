@@ -4,9 +4,14 @@ import com.example.enterprise.agentgateway.HistoryMessage;
 import com.example.enterprise.agentgateway.HistoryMessages;
 import com.example.enterprise.common.request.RequestIds;
 import com.example.enterprise.config.AgentServiceProperties;
+import com.example.enterprise.config.MemoryAuthorizationMode;
+import com.example.enterprise.config.MemoryAuthorizationProperties;
 import com.example.enterprise.internal.ActorTicketStore;
 import com.example.enterprise.internal.InternalKnowledgeQaTicketController;
 import com.example.enterprise.internal.KnowledgeQaTicketStore;
+import com.example.enterprise.internal.auth.AuthorizationGrantWriter;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.io.InputStream;
@@ -41,6 +46,8 @@ public class AgentClient {
     private final AgentServiceProperties properties;
     private final ActorTicketStore tickets;
     private final KnowledgeQaTicketStore knowledgeTickets;
+    private final MemoryAuthorizationMode authorizationMode;
+    private final AuthorizationGrantWriter memoryGrants;
 
     public AgentClient(
             @Qualifier("agentRestClient") RestClient agentRestClient,
@@ -48,11 +55,49 @@ public class AgentClient {
             AgentServiceProperties properties,
             ActorTicketStore tickets,
             KnowledgeQaTicketStore knowledgeTickets) {
+        this(agentRestClient, agentStreamRestClient, properties, tickets, knowledgeTickets,
+                MemoryAuthorizationMode.LEGACY, null);
+    }
+
+    @Autowired
+    public AgentClient(
+            @Qualifier("agentRestClient") RestClient agentRestClient,
+            @Qualifier("agentStreamRestClient") RestClient agentStreamRestClient,
+            AgentServiceProperties properties,
+            ActorTicketStore tickets,
+            KnowledgeQaTicketStore knowledgeTickets,
+            ObjectProvider<MemoryAuthorizationProperties> authorization,
+            ObjectProvider<AuthorizationGrantWriter> writers) {
+        this(agentRestClient, agentStreamRestClient, properties, tickets, knowledgeTickets,
+                mode(authorization), writers.getIfAvailable());
+    }
+
+    AgentClient(
+            RestClient agentRestClient,
+            RestClient agentStreamRestClient,
+            AgentServiceProperties properties,
+            ActorTicketStore tickets,
+            KnowledgeQaTicketStore knowledgeTickets,
+            MemoryAuthorizationMode authorizationMode,
+            AuthorizationGrantWriter memoryGrants) {
+        if (authorizationMode == MemoryAuthorizationMode.GRANT && memoryGrants == null) {
+            throw new IllegalStateException("grant 模式缺少 AuthorizationGrantWriter，不能回退旧授权");
+        }
         this.agentRestClient = agentRestClient;
         this.agentStreamRestClient = agentStreamRestClient;
         this.properties = properties;
         this.tickets = tickets;
         this.knowledgeTickets = knowledgeTickets;
+        this.authorizationMode = authorizationMode == null ? MemoryAuthorizationMode.LEGACY : authorizationMode;
+        this.memoryGrants = this.authorizationMode == MemoryAuthorizationMode.GRANT ? memoryGrants : null;
+    }
+
+    private static MemoryAuthorizationMode mode(ObjectProvider<MemoryAuthorizationProperties> authorization) {
+        MemoryAuthorizationProperties properties = authorization == null ? null : authorization.getIfAvailable();
+        if (properties == null || properties.getAuthorizationMode() == null) {
+            throw new IllegalStateException("必须明确配置 memory 授权模式");
+        }
+        return properties.getAuthorizationMode();
     }
 
     public AgentHealthResponse health() {
@@ -145,12 +190,15 @@ public class AgentClient {
         String actorTicket = tickets.issue(tenantId, actorId);
         String knowledgeTicket = null;
         try {
-            knowledgeTicket = knowledgeTickets.issue(
+            knowledgeTicket = KnowledgeQaRecallGrant.issueTicket(
+                    knowledgeTickets,
+                    memoryGrants,
+                    authorizationMode,
                     tenantId,
                     actorId,
                     conversationId,
-                    KnowledgeQaTicketStore.ACTION_STREAM,
-                    allowTenantRead);
+                    allowTenantRead,
+                    requestId);
             KnowledgeQaPythonRequest body = new KnowledgeQaPythonRequest(
                     conversationId, question, topK, retrievalStrategy, actorTicket, knowledgeTicket);
             agentStreamRestClient.post()

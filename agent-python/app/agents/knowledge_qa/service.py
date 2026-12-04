@@ -12,6 +12,7 @@ not replace ask().
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,11 +27,17 @@ from psycopg_pool import PoolClosed, PoolTimeout
 
 from app.agents.knowledge_qa.builder import build_knowledge_qa_graph
 from app.agents.knowledge_qa.events import public_text
+from app.agents.knowledge_qa.hold import pre_consume_hold
 from app.agents.knowledge_qa.intent import RECALL_INTENTS, classify_intent
 from app.agents.knowledge_qa.lease import ActiveLease, LeaseBridge, LeaseLoop
 from app.agents.knowledge_qa.nodes import _failure, format_response, validate_input
 from app.agents.knowledge_qa.run_context import RunContext
 from app.memory.context import MemoryAccessContext
+from app.memory.errors import MemoryAccessError, MemoryForbidden
+from app.persistence.authorization_transaction import (
+    CONSUME_DENIAL_SQLSTATE,
+    AuthorizationTransactionFailed,
+)
 from app.agents.knowledge_qa.threads import ThreadAccessError, assert_thread_access, parse_uuid, thread_id_for
 from app.persistence.fence_context import (
     EXECUTION_TOKEN_KEY,
@@ -39,12 +46,52 @@ from app.persistence.fence_context import (
     tenant_scope,
     unregister_execution,
 )
-from app.persistence.fenced_saver import FencedPostgresSaver, FencingViolation
+from app.core.config import settings
+from app.core.runtime_budget import WAIT_ALLOWANCE_SECONDS, compute_runtime_budget
+from app.persistence.db_budget import (
+    DbBudgetExhausted,
+    DbBudgetUnavailable,
+    RuntimeDeadlineExceeded,
+    current_request_budget,
+    forget_budget,
+    open_request_budget,
+    remember_budget,
+)
+from app.persistence.fenced_saver import CheckpointWriteStopped, FencedPostgresSaver, FencingViolation
 from app.persistence.redis_thread_lock import LOCK_RENEW_INTERVAL_SECONDS, LockAcquired, LockBusy
 from app.tools.contract_context import bind_actor_ticket, reset_actor_ticket
 from app.core.request_context import current_request_id, reset_request_id, set_request_id
 
 logger = logging.getLogger(__name__)
+
+
+def request_wall_ms() -> int:
+    """Whole-request deadline for one run, from the same settings that gate startup.
+
+    DAY103_RUNTIME_PROBE=1 allows DAY103_GRAPH_WALL_MS to make it shorter so a
+    shadow run can reach the deadline. A value above the computed one, or one
+    that is not an integer, is rejected rather than clipped.
+    """
+    wall = compute_runtime_budget(settings, settings.knowledge_qa_worker_join_seconds).graph_wall_ms
+    if os.environ.get("DAY103_RUNTIME_PROBE") == "1" and os.environ.get("DAY103_GRAPH_WALL_MS"):
+        shortened = int(os.environ["DAY103_GRAPH_WALL_MS"])
+        if not 200 <= shortened <= wall:
+            raise RuntimeError("DAY103_GRAPH_WALL_MS 必须在 200 到计算出的总时限之间")
+        return shortened
+    return wall
+
+
+def history_wall_ms() -> int:
+    """History does SQL only: the SQL budget plus the wait allowance."""
+    return int((settings.postgres_request_budget_ms / 1000 + WAIT_ALLOWANCE_SECONDS) * 1000)
+
+
+def _budget_error(exc: BaseException) -> tuple[str, str]:
+    if isinstance(exc, RuntimeDeadlineExceeded):
+        return "runtime_deadline_exceeded", "知识问答总时限已用完"
+    return "database_budget_exhausted", "数据库时间预算已用完"
+
+
 _UNSET = object()
 _CHECKPOINT_ERRORS = (PsycopgError, PoolTimeout, PoolClosed)
 _TERMINAL_OK = {"answered", "refused", "unsupported", "invalid_input"}
@@ -74,6 +121,21 @@ class HistoryResult:
 
 
 @dataclass(frozen=True)
+class RecallGrant:
+    grant_id: UUID
+    caller_proof: str
+    action: str
+    scope: str | None
+    request_id: str
+
+
+class RecallDenied(Exception):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
 class KnowledgeQAResult:
     status: str
     answer: str
@@ -97,6 +159,7 @@ class KnowledgeQAService:
         checkpointer: object | None = None,
         contract_tool: object | None = None,
         memory: object | None = None,
+        authorization_mode: str = "legacy",
         thread_lock: object | None = None,
         fence_store: object | None = None,
         lease_loop: object | None = None,
@@ -107,7 +170,10 @@ class KnowledgeQAService:
         self._default_top_k = default_top_k if isinstance(default_top_k, int) else 5
         self._default_strategy = default_strategy if isinstance(default_strategy, str) else "vector"
         self._rag = rag_service
+        if authorization_mode not in {"legacy", "grant"}:
+            raise ValueError("必须明确配置 memory 授权模式")
         self._memory = memory
+        self._authorization_mode = authorization_mode
         self._checkpointer = checkpointer
         self._thread_lock = thread_lock
         self._fence_store = fence_store
@@ -147,19 +213,29 @@ class KnowledgeQAService:
         actor_id: object = None,
         actor_ticket: str | None = None,
         allow_tenant_read: bool = False,
+        recall_grant: RecallGrant | None = None,
     ) -> KnowledgeQAResult:
         ticket = bind_actor_ticket(actor_ticket)
         try:
-            return self._ask(
-                tenant_id,
-                question,
-                top_k,
-                retrieval_strategy,
-                requested_intent,
-                conversation_id,
-                actor_id,
-                allow_tenant_read,
-            )
+            with open_request_budget(
+                current_request_id() or "ask",
+                budget_ms=settings.postgres_request_budget_ms,
+                statement_cap_ms=settings.postgres_statement_timeout_ms,
+                wall_ms=request_wall_ms(),
+            ):
+                return self._ask(
+                    tenant_id,
+                    question,
+                    top_k,
+                    retrieval_strategy,
+                    requested_intent,
+                    conversation_id,
+                    actor_id,
+                    allow_tenant_read,
+                    recall_grant,
+                )
+        except (DbBudgetExhausted, DbBudgetUnavailable) as exc:
+            return _result(_failure("failed", *_budget_error(exc)))
         finally:
             reset_actor_ticket(ticket)
 
@@ -173,12 +249,18 @@ class KnowledgeQAService:
         conversation_id: object,
         actor_id: object,
         allow_tenant_read: bool,
+        recall_grant: RecallGrant | None,
     ) -> KnowledgeQAResult:
         payload = _payload(tenant_id, question, top_k, retrieval_strategy, requested_intent)
         tenant = parse_uuid(tenant_id)
         actor = parse_uuid(actor_id) if actor_id is not None else None
         if self._checkpointer is None:
-            return self._invoke(payload, None, self._recall_context(payload, tenant, actor, allow_tenant_read), None, None)
+            if not pre_consume_hold():
+                return _result(_failure("failed", "run_cancelled", "工作流已取消"))
+            context = self._recall_or_deny(payload, tenant, actor, allow_tenant_read, recall_grant)
+            if isinstance(context, KnowledgeQAResult):
+                return context
+            return self._invoke(payload, None, context, None, None)
         conversation = parse_uuid(conversation_id)
         if tenant is None or conversation is None or (actor_id is not None and actor is None):
             return self._reject_scope(payload, tenant, conversation, actor_id, actor)
@@ -192,7 +274,12 @@ class KnowledgeQAService:
                 return _lease_failure("lease_unavailable")
             if kind == "forbidden":
                 return _result(_failure("failed", "thread_forbidden", "无权访问该会话。"))
-            return self._invoke(payload, config, self._recall_context(payload, tenant, actor, allow_tenant_read), control, lease)
+            if not pre_consume_hold(control):
+                return _result(_failure("failed", "run_cancelled", "工作流已取消"))
+            context = self._recall_or_deny(payload, tenant, actor, allow_tenant_read, recall_grant)
+            if isinstance(context, KnowledgeQAResult):
+                return context
+            return self._invoke(payload, config, context, control, lease)
 
     def stream_events(
         self,
@@ -207,6 +294,7 @@ class KnowledgeQAService:
         actor_ticket: str | None = None,
         allow_tenant_read: bool = False,
         control: RunControl | None = None,
+        recall_grant: RecallGrant | None = None,
     ) -> Iterator[Event]:
         """Yield workflow events for one trusted call.
 
@@ -217,38 +305,86 @@ class KnowledgeQAService:
         request_id, token = _bind_request_id()
         ticket = bind_actor_ticket(actor_ticket)
         try:
-            payload = _payload(tenant_id, question, top_k, retrieval_strategy, requested_intent)
-            tenant = parse_uuid(tenant_id)
-            actor = parse_uuid(actor_id) if actor_id is not None else None
-            if self._checkpointer is None:
-                context = self._recall_context(payload, tenant, actor, allow_tenant_read)
-                yield from self._play(payload, None, request_id, _conversation_text(conversation_id), control, context, None)
-                return
-            conversation = parse_uuid(conversation_id)
-            if tenant is None or conversation is None or (actor_id is not None and actor is None):
-                yield from self._play_rejection(payload, tenant, conversation, actor_id, actor, request_id)
-                return
-            if control is None:
-                control = RunControl()
-            with self._open_thread(tenant, conversation, actor, execute=True, control=control) as (kind, config, lease):
-                if kind == "busy":
-                    yield _failed(request_id, "thread_busy", "同一个会话正在执行，请等待本次完成后再继续。")
-                    return
-                if kind == "unavailable":
-                    yield _failed(request_id, "checkpoint_unavailable", "工作流状态暂时不可用")
-                    return
-                if kind == "lease_unavailable":
-                    yield _failed(request_id, "lease_unavailable", "会话锁暂时不可用")
-                    return
-                if kind == "forbidden":
-                    yield _failed(request_id, "thread_forbidden", "无权访问该会话。")
-                    return
-                context = self._recall_context(payload, tenant, actor, allow_tenant_read)
-                yield from self._play(payload, config, request_id, str(conversation), control, context, lease)
+            with open_request_budget(
+                request_id,
+                budget_ms=settings.postgres_request_budget_ms,
+                statement_cap_ms=settings.postgres_statement_timeout_ms,
+                wall_ms=request_wall_ms(),
+            ):
+                yield from self._stream_with_budget(
+                    request_id,
+                    tenant_id,
+                    question,
+                    top_k,
+                    retrieval_strategy,
+                    requested_intent,
+                    conversation_id,
+                    actor_id,
+                    allow_tenant_read,
+                    control,
+                    recall_grant,
+                )
+        except (DbBudgetExhausted, DbBudgetUnavailable) as exc:
+            yield _failed(request_id, *_budget_error(exc))
         finally:
             reset_actor_ticket(ticket)
             if token is not None:
                 reset_request_id(token)
+
+    def _stream_with_budget(
+        self,
+        request_id: str,
+        tenant_id: object,
+        question: object,
+        top_k: object,
+        retrieval_strategy: str | None,
+        requested_intent: str | None,
+        conversation_id: object,
+        actor_id: object,
+        allow_tenant_read: bool,
+        control: RunControl | None,
+        recall_grant: RecallGrant | None,
+    ) -> Iterator[Event]:
+        payload = _payload(tenant_id, question, top_k, retrieval_strategy, requested_intent)
+        tenant = parse_uuid(tenant_id)
+        actor = parse_uuid(actor_id) if actor_id is not None else None
+        if self._checkpointer is None:
+            if not pre_consume_hold(control):
+                yield _failed(request_id, "run_cancelled", "工作流已取消")
+                return
+            context = self._recall_or_deny(payload, tenant, actor, allow_tenant_read, recall_grant)
+            if isinstance(context, KnowledgeQAResult):
+                yield _failed(request_id, context.error_code or "memory_forbidden", context.error_message or "无权读取记忆")
+                return
+            yield from self._play(payload, None, request_id, _conversation_text(conversation_id), control, context, None)
+            return
+        conversation = parse_uuid(conversation_id)
+        if tenant is None or conversation is None or (actor_id is not None and actor is None):
+            yield from self._play_rejection(payload, tenant, conversation, actor_id, actor, request_id)
+            return
+        if control is None:
+            control = RunControl()
+        with self._open_thread(tenant, conversation, actor, execute=True, control=control) as (kind, config, lease):
+            if kind == "busy":
+                yield _failed(request_id, "thread_busy", "同一个会话正在执行，请等待本次完成后再继续。")
+                return
+            if kind == "unavailable":
+                yield _failed(request_id, "checkpoint_unavailable", "工作流状态暂时不可用")
+                return
+            if kind == "lease_unavailable":
+                yield _failed(request_id, "lease_unavailable", "会话锁暂时不可用")
+                return
+            if kind == "forbidden":
+                yield _failed(request_id, "thread_forbidden", "无权访问该会话。")
+                return
+            if not pre_consume_hold(control):
+                yield _failed(request_id, "run_cancelled", "工作流已取消")
+                return
+            context = self._recall_or_deny(payload, tenant, actor, allow_tenant_read, recall_grant)
+            if isinstance(context, KnowledgeQAResult):
+                yield _failed(request_id, context.error_code or "memory_forbidden", context.error_message or "无权读取记忆")
+                return
+            yield from self._play(payload, config, request_id, str(conversation), control, context, lease)
 
     def read_history(
         self,
@@ -259,8 +395,27 @@ class KnowledgeQAService:
         """Read completed turns for a trusted tenant, actor, and conversation.
 
         thread_id is derived here. The caller cannot supply one. This does not
-        invoke the graph or RAG.
+        invoke the graph or RAG. It runs under its own request deadline: the SQL
+        budget plus the same wait allowance a graph run gets, so a stalled pool
+        or lock cannot keep the worker thread past shutdown's wait.
         """
+        try:
+            with open_request_budget(
+                current_request_id() or "history",
+                budget_ms=settings.postgres_request_budget_ms,
+                statement_cap_ms=settings.postgres_statement_timeout_ms,
+                wall_ms=history_wall_ms(),
+            ):
+                return self._read_history(tenant_id, conversation_id, actor_id)
+        except (DbBudgetExhausted, DbBudgetUnavailable):
+            return HistoryResult(error_code="checkpoint_unavailable", error_message="工作流状态暂时不可用")
+
+    def _read_history(
+        self,
+        tenant_id: object,
+        conversation_id: object,
+        actor_id: object = None,
+    ) -> HistoryResult:
         tenant = parse_uuid(tenant_id)
         conversation = parse_uuid(conversation_id)
         actor = parse_uuid(actor_id) if actor_id is not None else None
@@ -368,17 +523,31 @@ class KnowledgeQAService:
                 yield _failed(request_id, "lease_lost", "会话执行权已丢失")
                 finished = True
                 return
+            except CheckpointWriteStopped:
+                yield _failed(request_id, "checkpoint_unavailable", "工作流状态暂时不可用")
+                finished = True
+                return
+            except (DbBudgetExhausted, DbBudgetUnavailable) as exc:
+                yield _failed(request_id, *_budget_error(exc))
+                finished = True
+                return
             except _CHECKPOINT_ERRORS:
                 yield _failed(request_id, "checkpoint_unavailable", "工作流状态暂时不可用")
                 finished = True
                 return
+            if not drained and control is not None and control.drain_requested:
+                drained = True
             lost = _lease_event(lease, request_id)
             if lost is not None:
                 yield lost
                 finished = True
                 return
             if drained:
-                logger.info("knowledge qa drain observed requestId=%s", request_id)
+                logger.info(
+                    "knowledge qa drain observed requestId=%s reason=%s",
+                    request_id,
+                    control.drain_reason if control is not None else "",
+                )
                 yield _failed(request_id, "run_cancelled", "工作流已取消")
                 finished = True
                 return
@@ -495,17 +664,23 @@ class KnowledgeQAService:
                     return
                 try:
                     fence = self._fence_store.next_fence(tenant, thread_id)  # type: ignore[attr-defined]
+                except (DbBudgetExhausted, DbBudgetUnavailable):
+                    raise
                 except Exception as exc:
                     logger.warning("knowledge qa fence allocation failed error=%s", type(exc).__name__)
                     yield "lease_unavailable", None, None
                     return
                 execution_token = secrets.token_urlsafe(32)
                 register_execution(execution_token, tenant, thread_id, fence)
+                active_budget = current_request_budget()
+                if active_budget is not None:
+                    remember_budget(execution_token, active_budget)
                 config = _thread_config(tenant, conversation, actor, thread_id, execution_token)
                 try:
                     with fence_scope(tenant, thread_id, fence):
                         yield "ready", config, lease
                 finally:
+                    forget_budget(execution_token)
                     unregister_execution(execution_token)
         finally:
             if lease is not None:
@@ -549,6 +724,10 @@ class KnowledgeQAService:
             return _lease_failure(lease.reason if lease is not None else None)
         except FencingViolation:
             return _lease_failure("lease_lost")
+        except CheckpointWriteStopped:
+            return _checkpoint_unavailable()
+        except (DbBudgetExhausted, DbBudgetUnavailable) as exc:
+            return _result(_failure("failed", *_budget_error(exc)))
         except _CHECKPOINT_ERRORS:
             return _checkpoint_unavailable()
         lost = _lease_event(lease, "")
@@ -556,15 +735,31 @@ class KnowledgeQAService:
             return _lease_failure(lease.reason if lease is not None else None)
         return _result(state)
 
+    def _recall_or_deny(
+        self,
+        payload: dict[str, object],
+        tenant: UUID | None,
+        actor: UUID | None,
+        allow_tenant_read: object,
+        recall_grant: RecallGrant | None,
+    ) -> RunContext | KnowledgeQAResult:
+        try:
+            return self._recall_context(payload, tenant, actor, allow_tenant_read, recall_grant)
+        except RecallDenied as denied:
+            message = "记忆服务暂时不可用" if denied.code == "memory_unavailable" else "无权读取记忆"
+            return _result(_failure("failed", denied.code, message))
+
     def _recall_context(
         self,
         payload: dict[str, object],
         tenant: UUID | None,
         actor: UUID | None,
         allow_tenant_read: object,
+        recall_grant: RecallGrant | None = None,
     ) -> RunContext:
-        """Recall before the graph starts. Failures continue with an empty context.
+        """Recall before the graph starts.
 
+        Legacy failures continue with an empty context. Grant failures do not.
         allow_tenant_write is always false. Recall is not a management operation.
         The snapshot is not refreshed if a memory changes while this run is in flight.
         """
@@ -574,30 +769,78 @@ class KnowledgeQAService:
             default_strategy=self._default_strategy,
         )
         if preview.get("status") == "invalid_input":
-            return RunContext()
+            return self._run_context()
         intent = classify_intent(preview.get("requested_intent"), preview.get("question"))
         if intent not in RECALL_INTENTS or self._memory is None or tenant is None or actor is None:
-            return RunContext()
+            return self._run_context()
         granted = allow_tenant_read if type(allow_tenant_read) is bool else False
-        try:
-            access = MemoryAccessContext.for_trusted_caller(
-                tenant_id=tenant,
-                actor_id=actor,
-                allow_tenant_read=granted,
-                allow_tenant_write=False,
-                request_id=current_request_id(),
-            )
-            snippets = self._memory.recall(access)  # type: ignore[attr-defined]
-        except Exception as exc:
-            logger.warning("memory recall skipped error=%s", exc.__class__.__name__)
-            return RunContext()
+        if self._authorization_mode == "grant":
+            snippets = self._recall_with_grant(tenant, actor, granted, recall_grant)
+        else:
+            try:
+                access = MemoryAccessContext.for_trusted_caller(
+                    tenant_id=tenant,
+                    actor_id=actor,
+                    allow_tenant_read=granted,
+                    allow_tenant_write=False,
+                    request_id=current_request_id(),
+                )
+                snippets = self._memory.recall(access)  # type: ignore[attr-defined]
+            except Exception as exc:
+                logger.warning("memory recall skipped error=%s", exc.__class__.__name__)
+                return self._run_context()
         lines: list[str] = []
         for item in snippets or ():
             content = getattr(item, "content", None)
             if type(content) is str and content.strip():
                 lines.append(content)
         logger.info("memory recall ready intent=%s count=%s", intent, len(lines))
-        return RunContext(memories=tuple(lines))
+        return self._run_context(tuple(lines))
+
+    def _run_context(self, memories: tuple[str, ...] = ()) -> RunContext:
+        return RunContext(memories=memories, db_budget=current_request_budget())
+
+    def _recall_with_grant(
+        self,
+        tenant: UUID,
+        actor: UUID,
+        allow_tenant_read: bool,
+        recall_grant: RecallGrant | None,
+    ) -> tuple[object, ...]:
+        expected_action = "memory_list_visible" if allow_tenant_read else "memory_list_user"
+        expected_scope = None if allow_tenant_read else "user"
+        if (
+            recall_grant is None
+            or recall_grant.action != expected_action
+            or recall_grant.scope != expected_scope
+            or recall_grant.grant_id is None
+            or not recall_grant.caller_proof
+        ):
+            raise RecallDenied("memory_forbidden")
+        access = MemoryAccessContext.for_trusted_caller(
+            tenant_id=tenant,
+            actor_id=actor,
+            allow_tenant_read=allow_tenant_read,
+            allow_tenant_write=False,
+            request_id=recall_grant.request_id,
+            grant_id=recall_grant.grant_id,
+            caller_proof=recall_grant.caller_proof,
+            action=recall_grant.action,
+            scope=recall_grant.scope,
+        )
+        try:
+            return self._memory.recall(access)  # type: ignore[attr-defined]
+        except RecallDenied:
+            raise
+        except (MemoryForbidden, MemoryAccessError):
+            raise RecallDenied("memory_forbidden")
+        except AuthorizationTransactionFailed as exc:
+            if exc.sqlstate == CONSUME_DENIAL_SQLSTATE:
+                raise RecallDenied("memory_forbidden")
+            raise RecallDenied("memory_unavailable")
+        except PsycopgError as exc:
+            logger.error("memory recall sql failed sqlstate=%s", exc.sqlstate)
+            raise RecallDenied("memory_unavailable")
 
 
 def _payload(

@@ -125,6 +125,25 @@ class KnowledgeQaTicketStoreTest {
         assertEquals(ACTOR, grant.actorId());
     }
 
+    @Test
+    void forgedWriteGrantAndMismatchedFlagDoNotParse() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-11-25T08:00:00Z"));
+        String proof = "c".repeat(43);
+        long expires = clock.instant().plusSeconds(60).toEpochMilli();
+        String write = "v2|" + TENANT + "|" + ACTOR + "|" + CONVERSATION
+                + "|knowledge_qa_stream|false|" + expires + "|" + UUID.randomUUID()
+                + "|memory_create_user|user|" + proof + "|day92-write";
+        assertTrue(KnowledgeQaTicketStore.parse(write, clock.instant()).isEmpty());
+        String mismatched = "v2|" + TENANT + "|" + ACTOR + "|" + CONVERSATION
+                + "|knowledge_qa_stream|false|" + expires + "|" + UUID.randomUUID()
+                + "|memory_list_visible|-|" + proof + "|day92-mismatch";
+        assertTrue(KnowledgeQaTicketStore.parse(mismatched, clock.instant()).isEmpty());
+        String history = "v2|" + TENANT + "|" + ACTOR + "|" + CONVERSATION
+                + "|knowledge_qa_history|false|" + expires + "|" + UUID.randomUUID()
+                + "|memory_list_user|user|" + proof + "|day92-history";
+        assertTrue(KnowledgeQaTicketStore.parse(history, clock.instant()).isEmpty());
+    }
+
     private static KnowledgeQaTicketStore store(Clock clock) {
         return KnowledgeQaTicketStores.memory(clock);
     }

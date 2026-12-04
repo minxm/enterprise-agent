@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from integration_env import load_integration_env
 import pytest
 from psycopg import Connection, OperationalError
 from psycopg_pool import ConnectionPool
@@ -311,7 +312,8 @@ def _assert_pool_guc_cleared(pool: ConnectionPool) -> None:
                 current_setting('app.tenant_memory_write', true)
             """
         ).fetchone()
-    assert row == ("", "", "", "")
+    # 没跑过事务的新连接返回 NULL，跑过的返回空串；都表示没有残留，不依赖池先交出哪条连接。
+    assert all(value in (None, "") for value in row)
 
 
 def _context(tenant_id: UUID, actor_id: UUID, *, allow_tenant_read: bool = False, allow_tenant_write: bool = False):
@@ -360,17 +362,7 @@ def _settings(env: dict[str, str]) -> Settings:
 
 
 def _root_env() -> dict[str, str]:
-    path = Path(__file__).resolve().parents[2] / ".env"
-    values: dict[str, str] = {}
-    if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+    return load_integration_env()
 
 
 def _migrator(env: dict[str, str]) -> Connection:

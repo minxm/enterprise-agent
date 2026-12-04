@@ -38,6 +38,14 @@ public class ActorTicketStore {
         void delete(String key);
 
         int size();
+
+        default String get(String key) {
+            throw new UnsupportedOperationException("ticket read is not available");
+        }
+
+        default void set(String key, String value, Duration ttl) {
+            throw new UnsupportedOperationException("ticket replace is not available");
+        }
     }
 
     static final class RedisTicketCommands implements TicketCommands {
@@ -65,6 +73,16 @@ public class ActorTicketStore {
         @Override
         public int size() {
             throw new UnsupportedOperationException("ticket count is not scanned");
+        }
+
+        @Override
+        public String get(String key) {
+            return redis.opsForValue().get(key);
+        }
+
+        @Override
+        public void set(String key, String value, Duration ttl) {
+            redis.opsForValue().set(key, value, ttl);
         }
     }
 
