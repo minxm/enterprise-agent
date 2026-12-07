@@ -118,6 +118,10 @@ export function contractStatusLabel(status: string): string {
   return CONTRACT_STATUS_LABELS[status] ?? status;
 }
 
+export function contractStatusOptions(): { value: string; label: string }[] {
+  return Object.entries(CONTRACT_STATUS_LABELS).map(([value, label]) => ({ value, label }));
+}
+
 export function contractErrorText(error: unknown): string {
   if (error instanceof RequestError || error instanceof ContractRegisterError) {
     return error.message || '请求失败';

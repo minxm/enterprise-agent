@@ -6,8 +6,9 @@ import {
   ProfileOutlined,
   ReadOutlined,
 } from '@ant-design/icons';
-import { Layout, Menu } from 'antd';
+import { Button, Layout, Menu } from 'antd';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { clearAccessToken } from '../api/request';
 import { useAppStore } from '../stores/appStore';
 
 const { Header, Sider, Content } = Layout;
@@ -29,6 +30,11 @@ export default function MainLayout() {
   const selectedKey =
     menuItems.find((item) => location.pathname === item.key || location.pathname.startsWith(`${item.key}/`))?.key ??
     '';
+
+  const logout = () => {
+    clearAccessToken();
+    navigate('/login', { replace: true });
+  };
 
   return (
     <Layout style={{ minHeight: '100%' }}>
@@ -55,8 +61,19 @@ export default function MainLayout() {
         />
       </Sider>
       <Layout>
-        <Header style={{ background: '#fff', paddingInline: 24, fontSize: 16, fontWeight: 600 }}>
-          Enterprise Agent
+        <Header
+          style={{
+            background: '#fff',
+            paddingInline: 24,
+            fontSize: 16,
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span>Enterprise Agent</span>
+          <Button onClick={logout}>退出</Button>
         </Header>
         <Content style={{ margin: 24 }}>
           <Outlet />

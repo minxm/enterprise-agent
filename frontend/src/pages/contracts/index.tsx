@@ -1,17 +1,18 @@
-import { Alert, Button, Card, Form, Input, Progress, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Form, Input, Progress, Select, Space, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { fetchPendingApprovals } from '../../api/approvals';
 import { createContract, fetchContract, fetchContractFiles, fetchContracts, linkContractFile } from '../../api/contracts';
-import type { ContractFileView, ContractPage, ContractView } from '../../api/contracts';
+import type { ContractFileView, ContractListQuery, ContractPage, ContractView } from '../../api/contracts';
 import { fetchStoredFiles, uploadStoredFile } from '../../api/files';
 import type { StoredFilePage, StoredFileView } from '../../api/files';
-import { rememberAccessToken, restoreAccessToken } from '../../api/request';
 import {
   STORAGE_STATUS_NOTE,
   ContractRegisterError,
   contractErrorText,
   contractStatusLabel,
+  contractStatusOptions,
   createSubmitLock,
   formatByteSize,
   registerContractForFile,
@@ -20,12 +21,12 @@ import {
   validateSelectedFile,
   type ContractDraft,
 } from '../../contracts/upload';
+import { contractReviewStatusLabel, reviewWorkbenchPath } from '../../contracts/review';
 
 const ACCEPT = '.pdf,.docx,.doc,.txt';
 
 export default function ContractsPage() {
   const navigate = useNavigate();
-  const [token, setToken] = useState<string | undefined>(() => restoreAccessToken());
   const [selected, setSelected] = useState<File>();
   const [progress, setProgress] = useState<number | null | undefined>(undefined);
   const [submitting, setSubmitting] = useState(false);
@@ -38,14 +39,19 @@ export default function ContractsPage() {
   const [contracts, setContracts] = useState<ContractPage>({ items: [], page: 0, size: 20, total: 0 });
   const [linkedFiles, setLinkedFiles] = useState<Record<string, ContractFileView[] | 'loading' | string>>({});
   const [listError, setListError] = useState<string>();
-  const [listsLoading, setListsLoading] = useState(() => Boolean(token));
-  const [pageError, setPageError] = useState<string>();
+  const [reviewStatus, setReviewStatus] = useState<'unknown' | Set<string>>('unknown');
+  const [listsLoading, setListsLoading] = useState(true);
+  const [contractQuery, setContractQuery] = useState<ContractListQuery>({});
   const lock = useRef(createSubmitLock());
   const fileInput = useRef<HTMLInputElement>(null);
 
   const loadLists = useCallback(async () => {
     setListsLoading(true);
-    const [fileResult, contractResult] = await Promise.allSettled([fetchStoredFiles(), fetchContracts()]);
+    const [fileResult, contractResult, approvalResult] = await Promise.allSettled([
+      fetchStoredFiles(),
+      fetchContracts(0, 20, contractQuery),
+      fetchPendingApprovals(),
+    ]);
     if (fileResult.status === 'fulfilled') {
       setFiles(fileResult.value);
     } else {
@@ -56,42 +62,19 @@ export default function ContractsPage() {
     } else {
       setContracts({ items: [], page: 0, size: 20, total: 0 });
     }
+    if (approvalResult.status === 'fulfilled') {
+      setReviewStatus(new Set(approvalResult.value.map((item) => item.contractId)));
+    } else {
+      setReviewStatus('unknown');
+    }
     const failure = [fileResult, contractResult].find((result) => result.status === 'rejected');
     setListError(failure && failure.status === 'rejected' ? contractErrorText(failure.reason) : undefined);
     setListsLoading(false);
-  }, []);
+  }, [contractQuery]);
 
   useEffect(() => {
-    if (!token) {
-      setListsLoading(false);
-      setFiles({ items: [], page: 0, size: 20, total: 0 });
-      setContracts({ items: [], page: 0, size: 20, total: 0 });
-      return;
-    }
     void loadLists();
-  }, [loadLists, token]);
-
-  const login = async (values: { tenantCode: string; username: string; password: string }) => {
-    setPageError(undefined);
-    const response = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Request-ID': crypto.randomUUID() },
-      body: JSON.stringify(values),
-    });
-    let body: { message?: string; data?: { token?: string } };
-    try {
-      body = (await response.json()) as { message?: string; data?: { token?: string } };
-    } catch {
-      setPageError('登录失败');
-      return;
-    }
-    if (!response.ok || !body.data?.token) {
-      setPageError(body.message || '登录失败');
-      return;
-    }
-    rememberAccessToken(body.data.token);
-    setToken(body.data.token);
-  };
+  }, [loadLists]);
 
   const fileProblem = selected ? validateSelectedFile(selected) : undefined;
 
@@ -212,17 +195,32 @@ export default function ContractsPage() {
     },
     { title: '合同标识', dataIndex: 'id', ellipsis: true, width: 280 },
     {
-      title: '审查',
-      key: 'review',
-      width: 100,
+      title: '审核状态',
+      key: 'reviewStatus',
+      width: 120,
       render: (_value, contract) => (
-        <Button
-          type="link"
-          data-testid={`open-review-${contract.id}`}
-          onClick={() => navigate(`/contracts/${contract.id}`)}
-        >
-          审查
-        </Button>
+        <span data-testid={`review-status-${contract.id}`}>
+          {contractReviewStatusLabel(reviewStatus === 'unknown' ? 'unknown' : reviewStatus.has(contract.id) ? 'pending' : 'none')}
+        </span>
+      ),
+    },
+    {
+      title: '操作',
+      key: 'review',
+      width: 210,
+      render: (_value, contract) => (
+        <Space size={0}>
+          <Button type="link" data-testid={`open-detail-${contract.id}`} onClick={() => navigate(`/contracts/${contract.id}`)}>
+            详情
+          </Button>
+          <Button
+            type="link"
+            data-testid={`open-review-${contract.id}`}
+            onClick={() => navigate(reviewWorkbenchPath(contract.id))}
+          >
+            发起智能审核
+          </Button>
+        </Space>
       ),
     },
     {
@@ -256,43 +254,14 @@ export default function ContractsPage() {
     },
   ];
 
-  if (!token) {
-    return (
-      <Space direction="vertical" size={16} style={{ display: 'flex' }}>
-        <Typography.Title level={3} style={{ margin: 0 }}>
-          合同管理
-        </Typography.Title>
-        <Card title="登录">
-          {pageError ? <Alert type="error" showIcon message={pageError} style={{ marginBottom: 16 }} /> : null}
-          <Form<{ tenantCode: string; username: string; password: string }>
-            layout="inline"
-            onFinish={(values) => void login(values)}
-          >
-            <Form.Item name="tenantCode" rules={[{ required: true, message: '填写租户编码' }]}>
-              <Input placeholder="租户编码" />
-            </Form.Item>
-            <Form.Item name="username" rules={[{ required: true, message: '填写用户名' }]}>
-              <Input placeholder="用户名" />
-            </Form.Item>
-            <Form.Item name="password" rules={[{ required: true, message: '填写密码' }]}>
-              <Input.Password placeholder="密码" />
-            </Form.Item>
-            <Button type="primary" htmlType="submit">
-              登录
-            </Button>
-          </Form>
-        </Card>
-      </Space>
-    );
-  }
-
   return (
     <Space direction="vertical" size={16} style={{ display: 'flex' }}>
       <Typography.Title level={3} style={{ margin: 0 }}>
         合同管理
       </Typography.Title>
       <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-        选择 PDF、DOCX、DOC 或 TXT，大小不超过 20 MB。文件只提交到 Java 上传接口。{STORAGE_STATUS_NOTE}
+        这里管理合同、文件和版本。选择 PDF、DOCX、DOC 或 TXT，大小不超过 20 MB。文件只提交到 Java 上传接口。{STORAGE_STATUS_NOTE}
+        智能审核在单独的审核页进行。
       </Typography.Paragraph>
       <Card title="上传合同文件">
         <Space direction="vertical" size={12} style={{ display: 'flex' }}>
@@ -422,15 +391,39 @@ export default function ContractsPage() {
       </Card>
       <Card title="合同">
         <Typography.Paragraph type="secondary">
-          来自 GET /api/v1/contracts。共 {contracts.total} 条，本页 {contracts.items.length} 条。合同列表本身不带回文件，点“查看文件”才会请求该合同的文件接口。
+          来自 GET /api/v1/contracts。共 {contracts.total} 条，本页 {contracts.items.length} 条。合同列表本身不带回文件，点“查看文件”才会请求该合同的文件接口。审核状态只反映已经查到的待审批任务。发起智能审核会带上合同标识。
         </Typography.Paragraph>
+        <Form
+          layout="inline"
+          style={{ marginBottom: 16, rowGap: 12 }}
+          onFinish={(values: { contractNo?: string; contractName?: string; status?: string }) => {
+            setContractQuery({
+              contractNo: values.contractNo,
+              contractName: values.contractName,
+              status: values.status,
+            });
+          }}
+        >
+          <Form.Item name="contractNo" label="合同编号">
+            <Input allowClear maxLength={64} />
+          </Form.Item>
+          <Form.Item name="contractName" label="名称">
+            <Input allowClear maxLength={200} />
+          </Form.Item>
+          <Form.Item name="status" label="状态">
+            <Select allowClear placeholder="全部" style={{ width: 140 }} options={contractStatusOptions()} />
+          </Form.Item>
+          <Button htmlType="submit" disabled={listsLoading || submitting}>
+            查询
+          </Button>
+        </Form>
         <Table
           rowKey="id"
           columns={contractColumns}
           dataSource={contracts.items}
           loading={listsLoading}
           pagination={false}
-          scroll={{ x: 1100 }}
+          scroll={{ x: 1320 }}
           locale={{ emptyText: listError ? '列表没有加载成功' : '没有合同' }}
         />
       </Card>

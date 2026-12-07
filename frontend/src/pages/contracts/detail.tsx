@@ -1,66 +1,64 @@
-import { Alert, Button, Card, Descriptions, Select, Space, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Descriptions, Space, Table, Tag, Typography } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { fetchPendingApprovals, fetchApproval } from '../../api/approvals';
+import { useNavigate, useParams } from 'react-router-dom';
+import { fetchPendingApprovals } from '../../api/approvals';
 import {
   createContractVersion,
   fetchContract,
   fetchContractVersions,
   fetchKnowledgeStatus,
+  submitContractKnowledge,
   type ContractVersionView,
   type ContractView,
+  type KnowledgeStatusView,
 } from '../../api/contracts';
-import type { SseFrame } from '../../api/sse';
-import { restoreAccessToken } from '../../api/request';
-import { startContractReview, streamApprovalRun } from '../../api/reviews';
-import { storedReview, type ApprovalView } from '../../approval/catalog';
-import ReviewFacts from '../../contracts/ReviewFacts';
-import { contractErrorText, contractStatusLabel, createSubmitLock } from '../../contracts/upload';
+import { canDecide, type ApprovalView } from '../../approval/catalog';
 import {
-  SSE_PROGRESS_NOTE,
+  knowledgeAction,
+  knowledgeAvailability,
+  knowledgeStatusText,
+  sameKnowledgeSnapshot,
+  selectKnowledgeStatus,
+  showIngestButton,
+  versionSummary,
+} from '../../contracts/knowledge';
+import {
   canCreateContractVersion,
-  canStartReview,
-  knowledgeStatusLabel,
-  reviewEventLabel,
+  contractReviewStatusLabel,
+  preferredVersionId,
+  reviewWorkbenchPath,
   supportsKnowledge,
 } from '../../contracts/review';
+import { contractErrorText, contractStatusLabel, createSubmitLock } from '../../contracts/upload';
 
-interface ShownEvent {
-  event: string;
-  label: string;
-}
+type FileKnowledge =
+  | { phase: 'loading' }
+  | { phase: 'error'; message: string }
+  | { phase: 'status'; view: KnowledgeStatusView };
 
-export default function ContractReviewPage() {
+export default function ContractDetailPage() {
   const navigate = useNavigate();
   const params = useParams();
   const contractId = params.contractId ?? '';
-  const [searchParams, setSearchParams] = useSearchParams();
-  const approvalId = searchParams.get('approvalId') ?? '';
-  const [token] = useState<string | undefined>(() => restoreAccessToken());
   const [contract, setContract] = useState<ContractView>();
   const [versions, setVersions] = useState<ContractVersionView[]>([]);
-  const [versionId, setVersionId] = useState<string>();
-  const [knowledgeStatus, setKnowledgeStatus] = useState<string>();
-  const [approval, setApproval] = useState<ApprovalView>();
-  const [events, setEvents] = useState<ShownEvent[]>([]);
+  const [pending, setPending] = useState<ApprovalView>();
+  const [reviewState, setReviewState] = useState<'pending' | 'none' | 'unknown'>('unknown');
   const [loading, setLoading] = useState(true);
-  const [running, setRunning] = useState(false);
+  const [working, setWorking] = useState(false);
   const [pageError, setPageError] = useState<string>();
-  const [streamNote, setStreamNote] = useState<string>();
+  const [knowledge, setKnowledge] = useState<Record<string, FileKnowledge>>({});
+  const [ingesting, setIngesting] = useState<Record<string, boolean>>({});
+  const [statusEpoch, setStatusEpoch] = useState(0);
   const lock = useRef(createSubmitLock());
-  const runningRef = useRef(false);
-
-  const rememberApproval = useCallback(
-    (id: string) => {
-      const next = new URLSearchParams(searchParams);
-      next.set('approvalId', id);
-      setSearchParams(next, { replace: true });
-    },
-    [searchParams, setSearchParams],
-  );
+  const polls = useRef<Record<string, number>>({});
+  const baselines = useRef<Record<string, KnowledgeStatusView | undefined>>({});
+  const queryGeneration = useRef<Record<string, number>>({});
 
   const load = useCallback(async () => {
-    if (!contractId || runningRef.current) {
+    if (!contractId) {
+      setLoading(false);
       return;
     }
     setLoading(true);
@@ -72,117 +70,154 @@ export default function ContractReviewPage() {
       ]);
       setContract(loadedContract);
       setVersions(loadedVersions);
-      const requested = approvalId;
-      let task: ApprovalView | undefined;
-      if (requested) {
-        task = await fetchApproval(requested);
-      } else {
-        try {
-          const pending = await fetchPendingApprovals();
-          task = pending.find((item) => item.contractId === contractId);
-          if (task) {
-            rememberApproval(task.approvalId);
-          }
-        } catch {
-          task = undefined;
-        }
-      }
-      setApproval(task);
-      const preferred = loadedVersions.find((item) => item.versionId === task?.versionId) ?? loadedVersions.find((item) => item.current) ?? loadedVersions[0];
-      setVersionId((current) => current ?? preferred?.versionId);
+      setStatusEpoch((value) => value + 1);
     } catch (error: unknown) {
       setPageError(contractErrorText(error));
     } finally {
       setLoading(false);
     }
-  }, [approvalId, contractId, rememberApproval]);
-
-  useEffect(() => {
-    if (!token) {
-      setLoading(false);
-      return;
+    try {
+      const task = (await fetchPendingApprovals()).find((item) => item.contractId === contractId);
+      setPending(task);
+      setReviewState(task ? 'pending' : 'none');
+    } catch {
+      setPending(undefined);
+      setReviewState('unknown');
     }
-    void load();
-  }, [load, token]);
-
-  const selected = versions.find((item) => item.versionId === versionId);
+  }, [contractId]);
 
   useEffect(() => {
-    if (!token || !contractId || !selected || !supportsKnowledge(selected.extension)) {
-      setKnowledgeStatus(undefined);
+    void load();
+  }, [load]);
+
+  const loadedId = contract?.id;
+  const eligibleFiles = (contract?.files ?? []).filter((file) => supportsKnowledge(file.extension));
+  const eligibleKey = eligibleFiles.map((file) => file.fileId).join(',');
+
+  useEffect(() => {
+    if (!loadedId || eligibleFiles.length === 0) {
       return;
     }
     let cancelled = false;
-    void fetchKnowledgeStatus(contractId, selected.fileId)
-      .then((status) => {
-        if (!cancelled) {
-          setKnowledgeStatus(status.knowledgeStatus);
-        }
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setKnowledgeStatus(undefined);
-          setPageError(contractErrorText(error));
-        }
-      });
+    const files = eligibleFiles;
+    polls.current = {};
+    baselines.current = {};
+    setKnowledge((current) => {
+      const next = { ...current };
+      for (const file of files) {
+        next[file.fileId] = { phase: 'loading' };
+      }
+      return next;
+    });
+    for (const file of files) {
+      const generation = (queryGeneration.current[file.fileId] ?? 0) + 1;
+      queryGeneration.current[file.fileId] = generation;
+      void fetchKnowledgeStatus(loadedId, file.fileId)
+        .then((view) => {
+          if (!cancelled && queryGeneration.current[file.fileId] === generation) {
+            setKnowledge((current) => ({ ...current, [file.fileId]: { phase: 'status', view } }));
+          }
+        })
+        .catch((error: unknown) => {
+          if (!cancelled && queryGeneration.current[file.fileId] === generation) {
+            setKnowledge((current) => ({ ...current, [file.fileId]: { phase: 'error', message: contractErrorText(error) } }));
+          }
+        });
+    }
     return () => {
       cancelled = true;
     };
-  }, [contractId, selected?.extension, selected?.fileId, token]);
+  }, [loadedId, eligibleKey, statusEpoch]);
 
-  const gate = canStartReview({
-    contractStatus: contract?.status ?? '',
-    knowledgeStatus,
-    hasPendingApproval: approval?.status === 'pending',
-    extension: selected?.extension,
-  });
-  const saved = storedReview(approval?.reviewResult);
-
-  const receiveFrames = (frame: SseFrame) => {
-    setEvents((current) => [...current, { event: frame.event, label: reviewEventLabel(frame.event) }]);
-  };
-
-  const start = async () => {
-    if (!selected || !gate.allowed || !lock.current.tryAcquire()) {
+  useEffect(() => {
+    if (!loadedId) {
       return;
     }
-    runningRef.current = true;
-    setRunning(true);
-    setPageError(undefined);
-    setStreamNote(undefined);
-    setEvents([]);
-    const controller = new AbortController();
-    let createdId = '';
+    const processing = Object.entries(knowledge).filter(
+      ([, item]) => item.phase === 'status' && item.view.knowledgeStatus === 'processing',
+    );
+    if (processing.length === 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      for (const [fileId] of processing) {
+        const seen = (polls.current[fileId] ?? 0) + 1;
+        if (seen > 15) {
+          continue;
+        }
+        polls.current[fileId] = seen;
+        void fetchKnowledgeStatus(loadedId, fileId)
+          .then((view) => {
+            setKnowledge((current) => {
+              const record = current[fileId];
+              const shown = record?.phase === 'status' ? record.view : undefined;
+              const next = seen >= 15 ? view : selectKnowledgeStatus(baselines.current[fileId], shown, view);
+              if (shown && sameKnowledgeSnapshot(shown, next)) {
+                return current;
+              }
+              if (next.knowledgeStatus !== 'processing') {
+                delete baselines.current[fileId];
+              }
+              return { ...current, [fileId]: { phase: 'status', view: next } };
+            });
+          })
+          .catch(() => undefined);
+      }
+    }, 2000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [loadedId, knowledge]);
+
+  const current = versions.find((item) => item.current);
+  const reviewVersionId = preferredVersionId(versions, current?.versionId);
+
+  const ingest = async (fileId: string) => {
+    const currentKnowledge = knowledge[fileId];
+    const availability = knowledgeAvailability(currentKnowledge?.phase === 'status' ? currentKnowledge.view.knowledgeStatus : undefined);
+    const retryAfterError = currentKnowledge?.phase === 'error';
+    if (!contract || ingesting[fileId] || (!retryAfterError && !showIngestButton(availability))) {
+      return;
+    }
+    const baseline: KnowledgeStatusView = currentKnowledge?.phase === 'status'
+      ? currentKnowledge.view
+      : {
+          fileId,
+          contractId: contract.id,
+          storageStatus: '',
+          knowledgeStatus: 'absent',
+          stage: null,
+          error: null,
+          documentId: null,
+          attempt: 0,
+        };
+    const generation = (queryGeneration.current[fileId] ?? 0) + 1;
+    queryGeneration.current[fileId] = generation;
+    baselines.current[fileId] = baseline;
+    polls.current[fileId] = 0;
+    setIngesting((current) => ({ ...current, [fileId]: true }));
     try {
-      const created = await startContractReview(contractId, selected.versionId);
-      createdId = created.approvalId;
-      setApproval(created);
-      rememberApproval(created.approvalId);
-      await streamApprovalRun(created.approvalId, receiveFrames, controller.signal);
+      const submitted = await submitContractKnowledge(contract.id, fileId);
+      if (queryGeneration.current[fileId] !== generation) {
+        return;
+      }
+      setKnowledge((current) => ({ ...current, [fileId]: { phase: 'status', view: submitted } }));
+      const viewed = await fetchKnowledgeStatus(contract.id, fileId);
+      if (queryGeneration.current[fileId] !== generation) {
+        return;
+      }
+      const next = selectKnowledgeStatus(baseline, submitted, viewed);
+      if (next.knowledgeStatus !== 'processing') {
+        delete baselines.current[fileId];
+      }
+      setKnowledge((current) => ({ ...current, [fileId]: { phase: 'status', view: next } }));
     } catch (error: unknown) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        setStreamNote('审查事件连接已中断。请刷新后查看审批任务，不会因此再次创建审查。');
-      } else {
-        setPageError(contractErrorText(error));
+      if (queryGeneration.current[fileId] === generation) {
+        delete baselines.current[fileId];
+        setKnowledge((current) => ({ ...current, [fileId]: { phase: 'error', message: contractErrorText(error) } }));
       }
     } finally {
-      if (createdId) {
-        try {
-          setApproval(await fetchApproval(createdId));
-        } catch (error: unknown) {
-          setPageError(contractErrorText(error));
-        }
-      }
-      runningRef.current = false;
-      lock.current.release();
-      setRunning(false);
-      if (createdId) {
-        try {
-          setContract(await fetchContract(contractId));
-        } catch (error: unknown) {
-          setPageError(contractErrorText(error));
-        }
-      }
+      setIngesting((current) => ({ ...current, [fileId]: false }));
     }
   };
 
@@ -190,126 +225,156 @@ export default function ContractReviewPage() {
     if (!lock.current.tryAcquire()) {
       return;
     }
-    setRunning(true);
+    setWorking(true);
     setPageError(undefined);
     try {
-      const created = await createContractVersion(contractId, fileId, '提交审查');
+      await createContractVersion(contractId, fileId, '提交审查');
       setVersions(await fetchContractVersions(contractId));
-      setVersionId(created.versionId);
     } catch (error: unknown) {
       setPageError(contractErrorText(error));
     } finally {
       lock.current.release();
-      setRunning(false);
+      setWorking(false);
     }
   };
 
-  if (!token) {
-    return (
-      <Card title="登录">
-        <Typography.Paragraph>查看合同审查前需要先登录。</Typography.Paragraph>
-        <Button type="primary" onClick={() => navigate('/contracts')}>
-          返回合同
-        </Button>
-      </Card>
-    );
-  }
+  const versionColumns: ColumnsType<ContractVersionView> = [
+    { title: '版本', dataIndex: 'versionLabel', width: 120 },
+    { title: '文件', dataIndex: 'filename', ellipsis: true },
+    {
+      title: '是否当前版本',
+      dataIndex: 'current',
+      width: 130,
+      render: (value: boolean) => (value ? <Tag color="blue">当前有效版本</Tag> : '历史版本'),
+    },
+    { title: '版本标识', dataIndex: 'versionId', ellipsis: true },
+  ];
 
   return (
     <Space direction="vertical" size={16} style={{ display: 'flex' }}>
       <Space>
         <Button onClick={() => navigate('/contracts')}>返回合同列表</Button>
-        <Button onClick={() => void load()} disabled={loading || running}>
+        <Button onClick={() => void load()} disabled={loading || working}>
           刷新
         </Button>
       </Space>
-      <Typography.Title level={3} style={{ margin: 0 }}>
-        合同审查
+      <Typography.Title level={3} style={{ margin: 0 }} data-testid="contract-detail-title">
+        合同详情
       </Typography.Title>
-      {pageError ? (
-        <Alert data-testid="review-error" type="error" showIcon message={pageError} />
-      ) : null}
-      <Card loading={loading} title="合同">
+      <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
+        这里查看合同资料、关联文件和版本。发起审核后进入智能审核页，不在这里执行模型审核。
+      </Typography.Paragraph>
+      {pageError ? <Alert type="error" showIcon message={pageError} /> : null}
+      <Card loading={loading} title="合同资料">
         {contract ? (
           <Descriptions column={1} bordered size="small">
             <Descriptions.Item label="合同编号">{contract.contractNo}</Descriptions.Item>
-            <Descriptions.Item label="标题">{contract.title}</Descriptions.Item>
+            <Descriptions.Item label="名称">{contract.title}</Descriptions.Item>
+            <Descriptions.Item label="类型">{contract.contractType}</Descriptions.Item>
+            <Descriptions.Item label="相对方">{contract.counterpartyName}</Descriptions.Item>
+            <Descriptions.Item label="金额">
+              {contract.amount} {contract.currency}
+            </Descriptions.Item>
             <Descriptions.Item label="合同标识">{contract.id}</Descriptions.Item>
-            <Descriptions.Item label="当前状态">
+            <Descriptions.Item label="合同状态">
               <Tag data-testid="contract-status">
                 {contractStatusLabel(contract.status)}（{contract.status}）
               </Tag>
             </Descriptions.Item>
+            <Descriptions.Item label="审核状态">
+              <span data-testid="detail-review-status">{contractReviewStatusLabel(reviewState)}</span>
+            </Descriptions.Item>
+            <Descriptions.Item label="当前有效版本">
+              {current ? `${current.versionLabel} · ${current.filename}` : '还没有版本'}
+            </Descriptions.Item>
           </Descriptions>
         ) : null}
       </Card>
-      <Card title="文件与版本">
+      <Card title="关联文件与版本">
         <Space direction="vertical" size={12} style={{ display: 'flex' }}>
           {(contract?.files ?? []).length === 0 ? <Typography.Text type="secondary">没有关联文件</Typography.Text> : null}
-          {(contract?.files ?? []).map((file) => (
-            <Space key={file.fileId} wrap>
-              <span>
-                {file.filename} · {file.extension} · {file.fileId}
-              </span>
-              {canCreateContractVersion(contract?.status ?? '') ? (
-                <Button disabled={running} onClick={() => void createVersion(file.fileId)}>
-                  用该文件创建版本
-                </Button>
-              ) : null}
-            </Space>
-          ))}
-          <Select
-            data-testid="version-select"
-            placeholder="选择文件版本"
-            value={versionId}
-            disabled={running || versions.length === 0}
-            options={versions.map((item) => ({
-              value: item.versionId,
-              label: `${item.versionLabel} · ${item.filename} · ${item.versionId}`,
-            }))}
-            onChange={(value) => {
-              setVersionId(value);
-              setKnowledgeStatus(undefined);
-            }}
+          {(contract?.files ?? []).map((file) => {
+            const record = knowledge[file.fileId];
+            const view = record?.phase === 'status' ? record.view : undefined;
+            const availability = knowledgeAvailability(view?.knowledgeStatus);
+            const eligible = supportsKnowledge(file.extension);
+            const action = knowledgeAction({
+              eligible,
+              availability,
+              requestFailed: record?.phase === 'error',
+              inFlight: Boolean(ingesting[file.fileId]),
+            });
+            return (
+              <Space key={file.fileId} direction="vertical" size={4}>
+                <span>
+                  {file.filename} · {file.extension} · {file.fileId}
+                </span>
+                <Typography.Text type="secondary">所属版本：{versionSummary(versions, file.fileId)}</Typography.Text>
+                {eligible ? (
+                  <Typography.Text data-testid={`knowledge-status-${file.fileId}`}>
+                    知识入库：{knowledgeLine(record)}
+                  </Typography.Text>
+                ) : (
+                  <Typography.Text type="secondary">该文件类型不能入库</Typography.Text>
+                )}
+                {view?.knowledgeStatus === 'failed' && view.error ? (
+                  <Alert type="error" showIcon message={view.error} />
+                ) : null}
+                {record?.phase === 'error' ? <Alert type="error" showIcon message={record.message} /> : null}
+                <Space wrap>
+                  {canCreateContractVersion(contract?.status ?? '') ? (
+                    <Button disabled={working} onClick={() => void createVersion(file.fileId)}>
+                      用该文件创建版本
+                    </Button>
+                  ) : null}
+                  {action.visible ? (
+                    <Button
+                      data-testid={`ingest-${file.fileId}`}
+                      disabled={action.disabled}
+                      onClick={() => void ingest(file.fileId)}
+                    >
+                      {ingesting[file.fileId] ? '正在提交' : '知识入库'}
+                    </Button>
+                  ) : null}
+                </Space>
+              </Space>
+            );
+          })}
+          <Table
+            rowKey="versionId"
+            columns={versionColumns}
+            dataSource={versions}
+            loading={loading}
+            pagination={false}
+            locale={{ emptyText: '没有版本' }}
           />
-          <Typography.Text data-testid="knowledge-status">
-            知识入库：{knowledgeStatusLabel(knowledgeStatus)}
-            {knowledgeStatus ? `（${knowledgeStatus}）` : ''}
-          </Typography.Text>
-          {!gate.allowed ? <Alert type="warning" showIcon message={gate.reason} /> : null}
-          <Button data-testid="start-review" type="primary" disabled={!gate.allowed || running} onClick={() => void start()}>
-            {running ? '正在处理' : '发起审查'}
-          </Button>
-        </Space>
-      </Card>
-      <Card title="审查过程">
-        <Typography.Paragraph type="secondary">{SSE_PROGRESS_NOTE}</Typography.Paragraph>
-        {streamNote ? <Alert type="warning" showIcon message={streamNote} /> : null}
-        <div data-testid="sse-log">
-          {events.length === 0 ? <Typography.Text type="secondary">还没有审查事件。</Typography.Text> : null}
-          {events.map((item, index) => (
-            <div key={`${item.event}-${index}`} data-testid={`sse-${item.event}`}>
-              {item.label}（{item.event}）
-            </div>
-          ))}
-        </div>
-      </Card>
-      <Card
-        title="已保存的审查结果"
-        extra={
-          approval ? (
-            <Button data-testid="open-approval" type="link" onClick={() => navigate(`/approvals/${approval.approvalId}`)}>
-              打开审批详情
+          <Space wrap>
+            <Button
+              type="primary"
+              data-testid="open-review-workbench"
+              disabled={!contract}
+              onClick={() => navigate(reviewWorkbenchPath(contractId, reviewVersionId))}
+            >
+              发起智能审核
             </Button>
-          ) : null
-        }
-      >
-        <ReviewFacts
-          review={saved}
-          expected={{ contractId, fileId: approval?.fileId ?? selected?.fileId, versionId: approval?.versionId ?? selected?.versionId }}
-          approvalStatus={approval?.status}
-        />
+            {pending && canDecide(pending) ? (
+              <Button data-testid="open-pending-approval" onClick={() => navigate(`/approvals/${pending.approvalId}`)}>
+                查看待审批任务
+              </Button>
+            ) : null}
+          </Space>
+        </Space>
       </Card>
     </Space>
   );
+}
+
+function knowledgeLine(record: FileKnowledge | undefined): string {
+  if (!record || record.phase === 'loading') {
+    return '正在查询';
+  }
+  if (record.phase === 'error') {
+    return '状态没有查询成功';
+  }
+  return knowledgeStatusText(record.view);
 }

@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { storedReview } from '../approval/catalog';
-import { canStartReview, reviewEventLabel, reviewMatchesSelection, reviewResultNote, reviewStartBody } from './review';
+import {
+  canStartReview,
+  contractReviewStatusLabel,
+  preferredVersionId,
+  reviewEventLabel,
+  reviewMatchesSelection,
+  reviewOutcomeLabel,
+  reviewResultNote,
+  reviewStartBody,
+  reviewWorkbenchPath,
+} from './review';
 
 describe('contract review entry', () => {
   it('sends only the version id when starting a review', () => {
@@ -24,6 +34,12 @@ describe('contract review entry', () => {
     expect(
       canStartReview({ contractStatus: 'draft', knowledgeStatus: 'ready', hasPendingApproval: false, extension: 'pdf' }).allowed,
     ).toBe(true);
+    expect(
+      canStartReview({ contractStatus: 'draft', knowledgeStatus: 'processing', hasPendingApproval: false, extension: 'pdf' }).allowed,
+    ).toBe(false);
+    expect(
+      canStartReview({ contractStatus: 'draft', knowledgeStatus: 'failed', hasPendingApproval: false, extension: 'docx' }).allowed,
+    ).toBe(false);
   });
 
   it('names the Java SSE events without treating them as the approval decision', () => {
@@ -55,5 +71,40 @@ describe('contract review entry', () => {
     expect(reviewResultNote(undefined)).toContain('关键词提取');
     expect(reviewResultNote('keyword_fallback')).toBe('关键词降级审查。本次没有采用模型结构化风险，结论来自关键词提取。');
     expect(reviewResultNote('model_structured')).toContain('不是已核实的合同事实');
+  });
+});
+
+describe('review workspace routing', () => {
+  it('opens the review page with the contract and version and without a tenant id', () => {
+    const path = reviewWorkbenchPath('contract-1', 'version-9');
+    const params = new URLSearchParams(path.slice(path.indexOf('?') + 1));
+    expect(path.startsWith('/reviews?')).toBe(true);
+    expect(params.get('contractId')).toBe('contract-1');
+    expect(params.get('versionId')).toBe('version-9');
+    expect([...params.keys()]).toEqual(['contractId', 'versionId']);
+    expect(reviewWorkbenchPath('contract-1')).toBe('/reviews?contractId=contract-1');
+  });
+
+  it('keeps the requested version only when that contract actually has it', () => {
+    const versions = [
+      { versionId: 'version-1', current: false },
+      { versionId: 'version-2', current: true },
+    ];
+    expect(preferredVersionId(versions, 'version-1')).toBe('version-1');
+    expect(preferredVersionId(versions, 'version-from-another-contract')).toBe('version-2');
+    expect(preferredVersionId(versions, undefined)).toBe('version-2');
+    expect(preferredVersionId([{ versionId: 'version-3', current: false }], undefined)).toBe('version-3');
+  });
+
+  it('labels pending review, keyword fallback, and model failure separately', () => {
+    expect(contractReviewStatusLabel('pending')).toBe('待人工审批');
+    expect(contractReviewStatusLabel('none')).toBe('—');
+    expect(contractReviewStatusLabel('unknown')).toBe('未查询');
+    expect(reviewOutcomeLabel([], 'model_structured')).toBe('模型审核结果');
+    expect(reviewOutcomeLabel([], 'keyword_fallback')).toBe('关键词降级');
+    expect(reviewOutcomeLabel(['run_failed'], undefined)).toBe('审查失败');
+    expect(reviewOutcomeLabel(['run_failed', 'review_ready'], 'keyword_fallback')).toBe('审查失败，已使用关键词降级');
+    expect(reviewOutcomeLabel(['run_failed'], 'model_structured')).not.toContain('成功');
+    expect(reviewOutcomeLabel([], undefined)).toBe('尚未完成');
   });
 });

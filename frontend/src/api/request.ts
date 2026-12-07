@@ -14,10 +14,42 @@ export function setAccessTokenReader(reader: TokenReader): void {
   readAccessToken = reader;
 }
 
+let unauthorizedRedirectPending = false;
+let onUnauthorized: (() => void) | undefined;
+
+/** 由路由在启动时注册。401 只通知这一处，页面不再各自处理跳转。 */
+export function setUnauthorizedHandler(handler: () => void): void {
+  onUnauthorized = handler;
+}
+
 /** 登录成功后写入 sessionStorage，并让后续请求读到这份 token。 */
 export function rememberAccessToken(token: string): void {
   writeStoredAccessToken(token);
   setAccessTokenReader(() => token);
+  unauthorizedRedirectPending = false;
+}
+
+/** 主动退出或登录失效时删掉 sessionStorage，并清空内存中的读取函数。 */
+export function clearAccessToken(): void {
+  try {
+    globalThis.sessionStorage?.removeItem(ACCESS_TOKEN_STORAGE_KEY);
+  } catch {
+    // 浏览器禁止访问存储时仍然清掉内存中的登录态。
+  }
+  setAccessTokenReader(() => undefined);
+}
+
+/**
+ * 仅用于 HTTP 401。多次同时失败只跳转一次。
+ * 403、网络错误和 5xx 不能调用这里。
+ */
+export function expireAccessToken(): void {
+  clearAccessToken();
+  if (unauthorizedRedirectPending) {
+    return;
+  }
+  unauthorizedRedirectPending = true;
+  onUnauthorized?.();
 }
 
 /** 页面重新加载后从 sessionStorage 恢复。没有记录时读取函数返回空。 */
@@ -82,8 +114,18 @@ request.interceptors.request.use((config: InternalAxiosRequestConfig) => {
 
 request.interceptors.response.use(
   (response) => response,
-  (error: AxiosError<unknown>) => Promise.reject(toRequestError(error)),
+  (error: AxiosError<unknown>) => {
+    const requestError = toRequestError(error);
+    if (error.response?.status === 401 && !isLoginRequest(error.config?.url)) {
+      expireAccessToken();
+    }
+    return Promise.reject(requestError);
+  },
 );
+
+function isLoginRequest(url: string | undefined): boolean {
+  return typeof url === 'string' && url.includes('/api/auth/login');
+}
 
 function toRequestError(error: AxiosError<unknown>): RequestError {
   if (error.response) {

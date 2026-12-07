@@ -1,4 +1,5 @@
 import type { ApiResponse } from '../types/api';
+import { selectKnowledgeStatus } from '../contracts/knowledge';
 import { contractRequestJson, linkFileBody, type ContractDraft } from '../contracts/upload';
 import { RequestError, request } from './request';
 
@@ -43,10 +44,22 @@ export interface ContractPage {
   total: number;
 }
 
-export async function fetchContracts(page = 0, size = 20): Promise<ContractPage> {
-  const response = await request.get<ApiResponse<ContractPage>>(CONTRACTS_PATH, {
-    params: { page, size },
-  });
+export interface ContractListQuery {
+  contractNo?: string;
+  contractName?: string;
+  counterpartyName?: string;
+  contractType?: string;
+  status?: string;
+}
+
+export async function fetchContracts(page = 0, size = 20, query: ContractListQuery = {}): Promise<ContractPage> {
+  const params: Record<string, string | number> = { page, size };
+  for (const [key, value] of Object.entries(query)) {
+    if (typeof value === 'string' && value.trim()) {
+      params[key] = value.trim();
+    }
+  }
+  const response = await request.get<ApiResponse<ContractPage>>(CONTRACTS_PATH, { params });
   return requirePage(response.data, '没有返回合同列表');
 }
 
@@ -121,14 +134,28 @@ export async function createContractVersion(
   return response.data.data;
 }
 
+export function contractKnowledgePath(contractId: string, fileId: string): string {
+  return `${CONTRACTS_PATH}/${contractId}/files/${fileId}/knowledge`;
+}
+
 export async function fetchKnowledgeStatus(contractId: string, fileId: string): Promise<KnowledgeStatusView> {
-  const response = await request.get<ApiResponse<KnowledgeStatusView>>(
-    `${CONTRACTS_PATH}/${contractId}/files/${fileId}/knowledge`,
-  );
-  if (!response.data.data?.knowledgeStatus) {
-    throw new RequestError(response.data.message || '没有返回知识入库状态', response.data.code);
-  }
-  return response.data.data;
+  const response = await request.get<ApiResponse<KnowledgeStatusView>>(contractKnowledgePath(contractId, fileId));
+  return requireKnowledge(response.data);
+}
+
+export async function submitContractKnowledge(contractId: string, fileId: string): Promise<KnowledgeStatusView> {
+  const response = await request.post<ApiResponse<KnowledgeStatusView>>(contractKnowledgePath(contractId, fileId));
+  return requireKnowledge(response.data);
+}
+
+export async function startContractKnowledge(
+  contractId: string,
+  fileId: string,
+  baseline?: KnowledgeStatusView,
+): Promise<KnowledgeStatusView> {
+  const submitted = await submitContractKnowledge(contractId, fileId);
+  const viewed = await fetchKnowledgeStatus(contractId, fileId);
+  return selectKnowledgeStatus(baseline, submitted, viewed);
 }
 
 export async function linkContractFile(contractId: string, fileId: string): Promise<ContractFileView> {
@@ -145,6 +172,13 @@ export async function linkContractFile(contractId: string, fileId: string): Prom
 function requireContract(body: ApiResponse<ContractView>, fallback: string): ContractView {
   if (!body.data?.id) {
     throw new RequestError(body.message || fallback, body.code);
+  }
+  return body.data;
+}
+
+function requireKnowledge(body: ApiResponse<KnowledgeStatusView>): KnowledgeStatusView {
+  if (!body.data?.fileId || !body.data.knowledgeStatus) {
+    throw new RequestError(body.message || '没有返回知识入库状态', body.code);
   }
   return body.data;
 }

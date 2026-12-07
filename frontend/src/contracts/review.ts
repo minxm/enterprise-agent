@@ -74,6 +74,55 @@ export function reviewStartBody(versionId: string): { versionId: string } {
   return { versionId };
 }
 
+export function reviewWorkbenchPath(contractId: string, versionId?: string): string {
+  const params = new URLSearchParams();
+  params.set('contractId', contractId);
+  if (versionId) {
+    params.set('versionId', versionId);
+  }
+  return `/reviews?${params.toString()}`;
+}
+
+export function preferredVersionId(
+  versions: readonly { versionId: string; current: boolean }[],
+  requested: string | undefined,
+): string | undefined {
+  if (requested && versions.some((item) => item.versionId === requested)) {
+    return requested;
+  }
+  return versions.find((item) => item.current)?.versionId ?? versions[0]?.versionId;
+}
+
+export function contractReviewStatusLabel(state: 'pending' | 'none' | 'unknown'): string {
+  if (state === 'pending') {
+    return '待人工审批';
+  }
+  if (state === 'unknown') {
+    return '未查询';
+  }
+  return '—';
+}
+
+export function reviewOutcomeLabel(
+  events: readonly string[],
+  method: 'model_structured' | 'keyword_fallback' | undefined,
+): string {
+  const failed = events.includes('run_failed');
+  if (failed && method === 'keyword_fallback') {
+    return '审查失败，已使用关键词降级';
+  }
+  if (failed) {
+    return '审查失败';
+  }
+  if (method === 'keyword_fallback') {
+    return '关键词降级';
+  }
+  if (method === 'model_structured') {
+    return '模型审核结果';
+  }
+  return '尚未完成';
+}
+
 export function canStartReview(input: {
   contractStatus: string;
   knowledgeStatus: string | undefined;

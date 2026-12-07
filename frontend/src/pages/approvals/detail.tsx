@@ -5,10 +5,8 @@ import { approveApproval, fetchApproval, rejectApproval } from '../../api/approv
 import { fetchContract, type ContractView } from '../../api/contracts';
 import type { SseFrame } from '../../api/sse';
 import { streamApprovalResume } from '../../api/reviews';
-import { restoreAccessToken } from '../../api/request';
 import {
   approvalErrorText,
-  approvalPageGate,
   approvalStatusLabel,
   canDecide,
   createSubmitLock,
@@ -28,9 +26,8 @@ export default function ApprovalDetailPage() {
   const navigate = useNavigate();
   const params = useParams();
   const approvalId = params.approvalId ?? '';
-  const [token] = useState<string | undefined>(() => restoreAccessToken());
   const [task, setTask] = useState<ApprovalView>();
-  const [loading, setLoading] = useState(() => approvalPageGate(token) === 'ready');
+  const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [reason, setReason] = useState('');
   const [reasonError, setReasonError] = useState<string>();
@@ -54,12 +51,12 @@ export default function ApprovalDetailPage() {
   }, [approvalId]);
 
   useEffect(() => {
-    if (approvalPageGate(token) !== 'ready' || !approvalId) {
+    if (!approvalId) {
       setLoading(false);
       return;
     }
     void load();
-  }, [approvalId, load, token]);
+  }, [approvalId, load]);
 
   useEffect(() => {
     if (!task?.contractId) {
@@ -155,17 +152,6 @@ export default function ApprovalDetailPage() {
     setReasonError(undefined);
     void applyResult(() => rejectApproval(task, reason));
   };
-
-  if (approvalPageGate(token) === 'login') {
-    return (
-      <Card title="登录">
-        <Typography.Paragraph>查看审批详情前需要先登录。</Typography.Paragraph>
-        <Button type="primary" onClick={() => navigate('/approvals')}>
-          返回审批列表
-        </Button>
-      </Card>
-    );
-  }
 
   return (
     <Space direction="vertical" size={16} style={{ display: 'flex' }}>

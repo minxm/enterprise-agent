@@ -1,8 +1,7 @@
-import { Button, Card, Form, Input, Modal, Select, Space, Table, Tag, Typography, Alert } from 'antd';
+import { Button, Card, Modal, Select, Space, Table, Tag, Typography, Alert } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useCallback, useEffect, useState } from 'react';
 import { fetchMemories } from '../../api/memories';
-import { rememberAccessToken, restoreAccessToken } from '../../api/request';
 import { commitArchive, commitDelete, commitMemory } from '../../memory/actions';
 import {
   ARCHIVE_CONFIRM,
@@ -15,7 +14,6 @@ import {
   formatMemoryTime,
   isActiveMemory,
   memoryErrorText,
-  memoryPageGate,
   scopeLabel,
   statusLabel,
   typeLabel,
@@ -28,10 +26,9 @@ import {
 import MemoryEditor, { type MemoryDraft } from './MemoryEditor';
 
 export default function MemoryPage() {
-  const [token, setToken] = useState<string | undefined>(() => restoreAccessToken());
   const [filter, setFilter] = useState<MemoryFilter>(EMPTY_MEMORY_FILTER);
   const [items, setItems] = useState<MemoryView[]>([]);
-  const [loading, setLoading] = useState(() => memoryPageGate(token) === 'ready');
+  const [loading, setLoading] = useState(true);
   const [pageError, setPageError] = useState<string>();
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<MemoryView>();
@@ -54,29 +51,8 @@ export default function MemoryPage() {
   }, []);
 
   useEffect(() => {
-    if (memoryPageGate(token) === 'login') {
-      setItems([]);
-      setLoading(false);
-      return;
-    }
     void load(filter);
-  }, [filter, load, token]);
-
-  const login = async (values: { tenantCode: string; username: string; password: string }) => {
-    setPageError(undefined);
-    const response = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Request-ID': crypto.randomUUID() },
-      body: JSON.stringify(values),
-    });
-    const body = (await response.json()) as { message?: string; data?: { token?: string } };
-    if (!response.ok || !body.data?.token) {
-      setPageError(body.message || '登录失败');
-      return;
-    }
-    rememberAccessToken(body.data.token);
-    setToken(body.data.token);
-  };
+  }, [filter, load]);
 
   const submit = async (draft: MemoryDraft) => {
     setSubmitting(true);
@@ -181,29 +157,7 @@ export default function MemoryPage() {
       <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
         这里管理你主动保存的偏好。个人记忆只属于当前用户；租户记忆是否可以创建，由服务端权限决定。
       </Typography.Paragraph>
-      {pageError && memoryPageGate(token) === 'login' ? <Alert type="error" showIcon message={pageError} /> : null}
-      {memoryPageGate(token) === 'login' ? (
-        <Card title="登录">
-          <Form<{ tenantCode: string; username: string; password: string }>
-            layout="inline"
-            onFinish={(values) => void login(values)}
-          >
-            <Form.Item name="tenantCode" rules={[{ required: true, message: '填写租户编码' }]}>
-              <Input placeholder="租户编码" />
-            </Form.Item>
-            <Form.Item name="username" rules={[{ required: true, message: '填写用户名' }]}>
-              <Input placeholder="用户名" />
-            </Form.Item>
-            <Form.Item name="password" rules={[{ required: true, message: '填写密码' }]}>
-              <Input.Password placeholder="密码" />
-            </Form.Item>
-            <Button type="primary" htmlType="submit">
-              登录
-            </Button>
-          </Form>
-        </Card>
-      ) : (
-        <Card>
+      <Card>
           <Space direction="vertical" size={16} style={{ display: 'flex' }}>
             <Space wrap>
               <Select
@@ -256,7 +210,6 @@ export default function MemoryPage() {
             />
           </Space>
         </Card>
-      )}
       <MemoryEditor
         open={editorOpen}
         memory={editing}

@@ -1,7 +1,7 @@
 import type { ApiResponse } from '../types/api';
 import { conversationListParams, type ConversationSummary } from '../knowledge/sessions';
 import { createSseParser, type SseFrame } from './sse';
-import { RequestError, createRequestId, currentAuthorization, request } from './request';
+import { RequestError, createRequestId, currentAuthorization, expireAccessToken, request } from './request';
 
 export const CONVERSATIONS_PATH = '/api/v1/agent/conversations';
 export const KNOWLEDGE_QA_STREAM_PATH = '/api/v1/agent/knowledge-qa/stream';
@@ -93,7 +93,11 @@ export async function streamKnowledgeQa(
 
 export async function readSseResponse(response: Response, onFrame: (frame: SseFrame) => void, signal?: AbortSignal): Promise<void> {
   if (!response.ok) {
-    throw await httpError(response);
+    const error = await httpError(response);
+    if (error.status === 401) {
+      expireAccessToken();
+    }
+    throw error;
   }
   if (!response.body) {
     throw new RequestError('响应没有事件流', response.status);

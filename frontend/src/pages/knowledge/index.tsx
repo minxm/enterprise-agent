@@ -1,6 +1,6 @@
-import { Button, Card, Form, Input, List, Select, Space, Tag, Typography } from 'antd';
+import { Button, Card, Input, List, Select, Space, Tag, Typography } from 'antd';
 import { useEffect, useRef, useState } from 'react';
-import { RequestError, rememberAccessToken, restoreAccessToken } from '../../api/request';
+import { RequestError } from '../../api/request';
 import {
   CONVERSATION_PAGE_SIZE,
   createConversation,
@@ -37,14 +37,13 @@ const STRATEGIES = [
 ];
 
 export default function KnowledgeQaPage() {
-  const [token, setToken] = useState<string | undefined>(() => restoreAccessToken());
   const [restoreId] = useState<string | undefined>(() => restoreConversationId());
   const [conversationId, setConversationId] = useState<string | undefined>(restoreId);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversationTotal, setConversationTotal] = useState(0);
   const [listError, setListError] = useState<string>();
   const [loadingMore, setLoadingMore] = useState(false);
-  const [historyLoading, setHistoryLoading] = useState(() => Boolean(token) && Boolean(restoreId));
+  const [historyLoading, setHistoryLoading] = useState(() => Boolean(restoreId));
   const [question, setQuestion] = useState('');
   const [strategy, setStrategy] = useState('vector');
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -58,11 +57,6 @@ export default function KnowledgeQaPage() {
   const running = turns.some((turn) => turn.run.running);
 
   useEffect(() => {
-    if (!token) {
-      setHistoryLoading(false);
-      setConversations([]);
-      return;
-    }
     const generation = viewRef.current.generation;
     const selected = viewRef.current.conversationId;
     const request = ++listRequest.current;
@@ -116,31 +110,7 @@ export default function KnowledgeQaPage() {
     return () => {
       cancelled = true;
     };
-  }, [token]);
-
-  const login = async (values: { tenantCode: string; username: string; password: string }) => {
-    setPageError(undefined);
-    const response = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Request-ID': crypto.randomUUID() },
-      body: JSON.stringify(values),
-    });
-    const body = (await response.json()) as { message?: string; data?: { token?: string } };
-    if (!response.ok || !body.data?.token) {
-      setPageError(body.message || '登录失败');
-      return;
-    }
-    abortRef.current?.abort();
-    abortRef.current = undefined;
-    setController(undefined);
-    viewRef.current = { generation: viewRef.current.generation + 1, conversationId: undefined };
-    setConversationId(undefined);
-    rememberConversationId(undefined);
-    setTurns([]);
-    const accessToken = body.data.token;
-    rememberAccessToken(accessToken);
-    setToken(accessToken);
-  };
+  }, []);
 
   const refreshConversations = async () => {
     const request = ++listRequest.current;
@@ -234,7 +204,7 @@ export default function KnowledgeQaPage() {
     setActiveId(undefined);
     setPageError(undefined);
     historyErrorRef.current = false;
-    if (!nextId || !token) {
+    if (!nextId) {
       setHistoryLoading(false);
       return;
     }
@@ -357,28 +327,10 @@ export default function KnowledgeQaPage() {
       <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
         可以询问知识库，也可以查询合同。例如：查询合同编号 HT-2026-001 的基本信息、当前版本和审批状态。答案在本轮执行结束后一次返回。
       </Typography.Paragraph>
-      {token ? null : (
-        <Card title="登录">
-          <Form layout="inline" onFinish={login}>
-            <Form.Item name="tenantCode" rules={[{ required: true, message: '填写租户编码' }]}>
-              <Input placeholder="租户编码" />
-            </Form.Item>
-            <Form.Item name="username" rules={[{ required: true, message: '填写用户名' }]}>
-              <Input placeholder="用户名" />
-            </Form.Item>
-            <Form.Item name="password" rules={[{ required: true, message: '填写密码' }]}>
-              <Input.Password placeholder="密码" />
-            </Form.Item>
-            <Button type="primary" htmlType="submit">
-              登录
-            </Button>
-          </Form>
-        </Card>
-      )}
       <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
         <Card title={`会话${conversationTotal > 0 ? `（${conversationTotal}）` : ''}`} style={{ width: 280, flex: '0 0 280px' }}>
           <Space direction="vertical" size={8} style={{ display: 'flex' }}>
-            <Button onClick={() => openConversation(undefined)} disabled={!token} block>
+            <Button onClick={() => openConversation(undefined)} block>
               新建对话
             </Button>
             {conversations.map((item) => (
@@ -394,7 +346,7 @@ export default function KnowledgeQaPage() {
             ))}
             {conversations.length === 0 ? <Typography.Text type="secondary">还没有会话</Typography.Text> : null}
             {conversations.length < conversationTotal ? (
-              <Button onClick={() => void loadMore()} loading={loadingMore} disabled={!token} block>
+              <Button onClick={() => void loadMore()} loading={loadingMore} block>
                 更早的会话
               </Button>
             ) : null}
@@ -415,11 +367,11 @@ export default function KnowledgeQaPage() {
               onChange={(event) => setQuestion(event.target.value)}
               placeholder="输入知识问题，或查询合同编号 HT-2026-001"
               autoSize={{ minRows: 2, maxRows: 4 }}
-              disabled={!token || historyLoading}
+              disabled={historyLoading}
             />
             <Space>
               <Select value={strategy} options={STRATEGIES} onChange={setStrategy} disabled={running || historyLoading} style={{ width: 180 }} />
-              <Button type="primary" onClick={() => void send()} disabled={!token || historyLoading || running || question.trim() === ''}>
+              <Button type="primary" onClick={() => void send()} disabled={historyLoading || running || question.trim() === ''}>
                 发送
               </Button>
               <Button danger disabled={!running} onClick={() => controller?.abort()}>
