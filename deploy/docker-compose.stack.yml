@@ -1,0 +1,214 @@
+# Isolated full stack. Do not set name here; pass -p so this file cannot attach
+# to the existing enterprise-agent project or its volumes.
+# Host ports are required and must not be 5432, 6379, or 9000.
+# Java and Python application services do not receive migrator passwords.
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      BUSINESS_MIGRATOR_PASSWORD: ${BUSINESS_MIGRATOR_PASSWORD:?BUSINESS_MIGRATOR_PASSWORD is required}
+      BUSINESS_APP_PASSWORD: ${BUSINESS_APP_PASSWORD:?BUSINESS_APP_PASSWORD is required}
+      AGENT_MIGRATOR_PASSWORD: ${AGENT_MIGRATOR_PASSWORD:?AGENT_MIGRATOR_PASSWORD is required}
+      AGENT_APP_PASSWORD: ${AGENT_APP_PASSWORD:?AGENT_APP_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:?POSTGRES_PORT is required}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ../database/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  redis:
+    image: redis:7.4.12-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    # 口令只留在环境变量里，由 shell 写入配置文件后再 exec。进程参数和 docker inspect 的 Cmd 不包含口令明文。
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        umask 077
+        printf 'appendonly yes\nappendfsync everysec\nrequirepass %s\nprotected-mode yes\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf
+    ports:
+      - "127.0.0.1:${REDIS_PORT:?REDIS_PORT is required}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  minio:
+    image: ghcr.io/tsouza/cerberus-mirror/minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:?MINIO_API_PORT is required}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:?MINIO_CONSOLE_PORT is required}:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s
+
+  minio-init:
+    image: ghcr.io/tsouza/cerberus-mirror/minio/mc:RELEASE.2025-08-13T08-35-41Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:?MINIO_BUCKET is required}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$MINIO_BUCKET"
+
+  business-migrate:
+    build:
+      context: ../backend-java
+    image: enterprise-agent-java:day119
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: migrate
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      BUSINESS_MIGRATOR_PASSWORD: ${BUSINESS_MIGRATOR_PASSWORD:?BUSINESS_MIGRATOR_PASSWORD is required}
+    # 镜像 ENTRYPOINT 已经是 java -jar /app/app.jar。这里只追加 profile 参数。
+    command: ["--spring.profiles.active=migrate"]
+
+  agent-migrate:
+    build:
+      context: ../agent-python
+    image: enterprise-agent-python:day119
+    restart: "no"
+    depends_on:
+      business-migrate:
+        condition: service_completed_successfully
+    environment:
+      AGENT_DISABLE_DOTENV: "1"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      AGENT_MIGRATOR_USER: agent_migrator
+      AGENT_MIGRATOR_PASSWORD: ${AGENT_MIGRATOR_PASSWORD:?AGENT_MIGRATOR_PASSWORD is required}
+    command: ["python", "-m", "app.persistence.migrate"]
+
+  python:
+    image: enterprise-agent-python:day119
+    restart: unless-stopped
+    depends_on:
+      agent-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      AGENT_DISABLE_DOTENV: "1"
+      APP_ENV: prod
+      ENTERPRISE_INFRA_ENABLED: "true"
+      MEMORY_AUTHORIZATION_MODE: legacy
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      AGENT_APP_USER: agent_app
+      AGENT_APP_PASSWORD: ${AGENT_APP_PASSWORD:?AGENT_APP_PASSWORD is required}
+      AGENT_MIGRATOR_USER: agent_migrator
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      AGENT_INTERNAL_TOKEN: ${AGENT_INTERNAL_TOKEN:?AGENT_INTERNAL_TOKEN is required}
+      JAVA_BASE_URL: http://java:8080
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      SILICONFLOW_BASE_URL: https://api.siliconflow.cn/v1
+      CONTRACT_REVIEW_MODEL_ENABLED: "true"
+    # Python 只在 Compose 网络内提供 /internal/v1。健康检查在容器内访问 127.0.0.1:8000，不映射宿主机端口。
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=3)"
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 25s
+
+  java:
+    image: enterprise-agent-java:day119
+    restart: unless-stopped
+    depends_on:
+      python:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      BUSINESS_APP_PASSWORD: ${BUSINESS_APP_PASSWORD:?BUSINESS_APP_PASSWORD is required}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      MINIO_BUCKET: ${MINIO_BUCKET:?MINIO_BUCKET is required}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      AGENT_SERVICE_BASE_URL: http://python:8000
+      AGENT_INTERNAL_TOKEN: ${AGENT_INTERNAL_TOKEN:?AGENT_INTERNAL_TOKEN is required}
+      ENTERPRISE_MEMORY_AUTHORIZATION_MODE: legacy
+    ports:
+      - "127.0.0.1:${JAVA_PORT:?JAVA_PORT is required}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+      start_period: 40s
+
+  frontend:
+    build:
+      context: ../frontend
+    image: enterprise-agent-frontend:day119
+    restart: unless-stopped
+    depends_on:
+      java:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:?FRONTEND_PORT is required}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+volumes:
+  postgres-data:
+  redis-data:
+  minio-data:

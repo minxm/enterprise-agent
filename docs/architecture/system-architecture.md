@@ -1,6 +1,6 @@
 ﻿# Enterprise Agent 系统架构
 
-本文是第一阶段架构基线。当前仓库里的业务代码大多仍是占位，实现以本文、[模块边界](./module-boundaries.md) 和 [数据库设计](../database/database-design.md) 为准。
+本文是早期架构基线。文中“业务代码大多仍是占位”和“不提交 Compose”已经过时。第一阶段的实现、部署和验收以 [交付架构](../delivery/architecture.md) 和 [最终验收](../delivery/final-acceptance.md) 为准。模块边界和数据库设计仍可作背景，与交付文档冲突时以交付文档为准。
 
 ## 1. 第一阶段范围
 

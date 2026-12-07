@@ -11,7 +11,6 @@ import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
-import org.springframework.http.HttpStatus;
 import org.springframework.web.client.RestClient;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -67,12 +66,40 @@ class HttpApprovalNotifierTest {
         server.start();
         try {
             HttpApprovalNotifier notifier = notifier(server.getAddress().getPort());
-            ApprovalException exception = assertThrows(ApprovalException.class,
+            AgentResumeException exception = assertThrows(AgentResumeException.class,
                     () -> notifier.start(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID()));
-            assertEquals(HttpStatus.BAD_GATEWAY, exception.status());
+            assertEquals("工作流未完成", exception.detail());
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void failedEventKeepsThePublicPythonMessage() {
+        AgentResumeException exception = assertThrows(AgentResumeException.class, () -> HttpApprovalNotifier.requireEvent(
+                "event: run_failed\ndata: {\"error_code\":\"review_rejected\",\"message\":\"审批流程不存在\"}\n\n",
+                "run_completed"));
+        assertEquals("审批流程不存在", exception.detail());
+    }
+
+    @Test
+    void garbageBodyIsAParseFailure() {
+        AgentResumeException exception = assertThrows(AgentResumeException.class,
+                () -> HttpApprovalNotifier.requireEvent("not-an-event", "run_completed"));
+        assertEquals("Agent 服务响应无法解析", exception.detail());
+    }
+
+    @Test
+    void connectionFailureIsUnavailable() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.start();
+        int port = server.getAddress().getPort();
+        server.stop(0);
+        HttpApprovalNotifier notifier = notifier(port);
+        AgentResumeException exception = assertThrows(AgentResumeException.class,
+                () -> notifier.resume(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID()));
+        assertEquals("Agent 服务不可用", exception.detail());
+        assertFalse(exception.detail().contains("无法解析"));
     }
 
     private static HttpApprovalNotifier notifier(int port) {

@@ -9,6 +9,20 @@
 *.key
 # 隔离集成测试环境生成的口令文件
 agent-python/tests/_integration/
+# 隔离全栈部署生成的口令文件和本次验收脚本输出
+deploy/stack.env
+deploy/_day119_smoke.py
+deploy/_day119_smoke_result.json
+deploy/_day119_user.sql
+deploy/_day119_pdf.py
+deploy/_day119_contract.pdf
+deploy/_day119_follow.py
+deploy/_day119_follow.json
+deploy/_day120_approval.py
+deploy/_day120_approval.json
+deploy/_day120_down.json
+deploy/_day121_regression.py
+deploy/_day121_regression.json
 
 # ==============================
 # Frontend - Node.js

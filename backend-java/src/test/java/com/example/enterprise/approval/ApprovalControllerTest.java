@@ -68,6 +68,24 @@ class ApprovalControllerTest {
     }
 
     @Test
+    void savedDecisionStaysAttachedWhenResumeFails() {
+        authenticate();
+        ApprovalViews.ApprovalView view = new ApprovalViews.ApprovalView(
+                approvalId, UUID.randomUUID(), null, "approved", "approved", null,
+                userId, UUID.randomUUID(), 1, java.time.Instant.now(), java.time.Instant.now(),
+                null, null, null);
+        when(approvals.approve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(approvalId), org.mockito.ArgumentMatchers.eq(0), org.mockito.ArgumentMatchers.isNull()))
+                .thenReturn(view);
+        when(notifier.resume(tenantId, userId, approvalId)).thenThrow(new AgentResumeException("审批流程不存在"));
+        ObjectNode body = json.createObjectNode().put("version", 0);
+        SavedDecisionResumeException exception = assertThrows(SavedDecisionResumeException.class,
+                () -> controller.approve(approvalId, body));
+        assertEquals(view, exception.view());
+        assertEquals("审批已保存，工作流恢复失败：审批流程不存在", exception.getMessage());
+        verify(approvals).approve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(approvalId), org.mockito.ArgumentMatchers.eq(0), org.mockito.ArgumentMatchers.isNull());
+    }
+
+    @Test
     void decisionBodyCannotCarryAnApprovedFlag() {
         authenticate();
         ObjectNode body = json.createObjectNode().put("version", 0).put("approved", true);

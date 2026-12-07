@@ -99,14 +99,14 @@ public class ApprovalController {
     @PostMapping("/{approvalId}/approve")
     public ApiResponse<ApprovalView> approve(@PathVariable UUID approvalId, @RequestBody JsonNode body) {
         ApprovalView view = decision(approvalId, body, true);
-        notify("resume", view);
+        resumeSaved(view);
         return ApiResponse.success(view);
     }
 
     @PostMapping("/{approvalId}/reject")
     public ApiResponse<ApprovalView> reject(@PathVariable UUID approvalId, @RequestBody JsonNode body) {
         ApprovalView view = decision(approvalId, body, false);
-        notify("resume", view);
+        resumeSaved(view);
         return ApiResponse.success(view);
     }
 
@@ -136,6 +136,17 @@ public class ApprovalController {
         return approvals.reject(user, approvalId, version, reason);
     }
 
+    private void resumeSaved(ApprovalView view) {
+        try {
+            AuthenticatedUser user = currentUser();
+            notifier.resume(user.tenantId(), view.requestedBy(), view.approvalId());
+        } catch (AgentResumeException exception) {
+            throw new SavedDecisionResumeException(view, exception.detail());
+        } catch (RuntimeException exception) {
+            throw new SavedDecisionResumeException(view, "工作流恢复失败");
+        }
+    }
+
     private String notify(String action, ApprovalView view) {
         try {
             AuthenticatedUser user = currentUser();
@@ -143,10 +154,13 @@ public class ApprovalController {
                 return notifier.start(user.tenantId(), view.requestedBy(), view.approvalId());
             }
             return notifier.resume(user.tenantId(), view.requestedBy(), view.approvalId());
+        } catch (AgentResumeException exception) {
+            String prefix = "start".equals(action) ? "审批流程启动失败：" : "工作流恢复失败：";
+            throw new ApprovalException(HttpStatus.BAD_GATEWAY, prefix + exception.detail());
         } catch (ApprovalException exception) {
             throw exception;
         } catch (RuntimeException exception) {
-            String message = "start".equals(action) ? "审批流程启动失败" : "审批已保存，恢复工作流失败";
+            String message = "start".equals(action) ? "审批流程启动失败" : "工作流恢复失败";
             throw new ApprovalException(HttpStatus.BAD_GATEWAY, message);
         }
     }
