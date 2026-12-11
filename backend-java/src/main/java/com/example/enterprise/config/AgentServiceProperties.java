@@ -42,6 +42,10 @@ public class AgentServiceProperties {
 
     private String internalToken = "";
 
+    private String internalTokenPrevious = "";
+
+    private String internalTokenPreviousUntil = "";
+
     public String getBaseUrl() {
         return baseUrl;
     }
@@ -128,5 +132,21 @@ public class AgentServiceProperties {
 
     public void setInternalToken(String internalToken) {
         this.internalToken = internalToken;
+    }
+
+    public String getInternalTokenPrevious() {
+        return internalTokenPrevious;
+    }
+
+    public void setInternalTokenPrevious(String internalTokenPrevious) {
+        this.internalTokenPrevious = internalTokenPrevious;
+    }
+
+    public String getInternalTokenPreviousUntil() {
+        return internalTokenPreviousUntil;
+    }
+
+    public void setInternalTokenPreviousUntil(String internalTokenPreviousUntil) {
+        this.internalTokenPreviousUntil = internalTokenPreviousUntil;
     }
 }

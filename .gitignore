@@ -11,6 +11,10 @@
 agent-python/tests/_integration/
 # 隔离全栈部署生成的口令文件和本次验收脚本输出
 deploy/stack.env
+deploy/stack.auth.env
+deploy/stack.rotation-test.env
+deploy/_rotation_harness.py
+deploy/_rotation_java.jar
 deploy/_day119_smoke.py
 deploy/_day119_smoke_result.json
 deploy/_day119_user.sql

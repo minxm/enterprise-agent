@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.internal_tokens import utc_now, validate_internal_tokens
 from app.core.runtime_budget import validate_runtime_budget
 
 EMBEDDING_MODEL_NAME = "Qwen/Qwen3-Embedding-0.6B"
@@ -44,6 +45,7 @@ class Settings(BaseSettings):
     postgres_host: str = ""
     postgres_port: int = 5432
     postgres_db: str = ""
+    postgres_memory_db: str = ""
     agent_app_user: str = "agent_app"
     agent_app_password: str = ""
     agent_migrator_user: str = "agent_migrator"
@@ -77,6 +79,8 @@ class Settings(BaseSettings):
     rag_eval_judge_model: str = CHAT_MODEL_NAME
     rag_eval_judge_timeout_seconds: float = 60
     agent_internal_token: str = ""
+    agent_internal_token_previous: str = ""
+    agent_internal_token_previous_until: str = ""
     java_base_url: str = ""
     java_timeout_seconds: float = 5.0
     postgres_statement_timeout_ms: int = 10_000
@@ -152,12 +156,16 @@ class Settings(BaseSettings):
         judge_timeout = self.rag_eval_judge_timeout_seconds
         if isinstance(judge_timeout, bool) or not isinstance(judge_timeout, (int, float)) or not 0 < float(judge_timeout) <= 120:
             raise ValueError("RAG_EVAL_JUDGE_TIMEOUT_SECONDS 必须在 0 到 120 秒之间")
-        token = self.agent_internal_token.strip()
-        if any(char in token for char in "\r\n"):
-            raise ValueError("AGENT_INTERNAL_TOKEN 不能包含换行")
-        if len(token) > 256:
-            raise ValueError("AGENT_INTERNAL_TOKEN 过长")
-        self.agent_internal_token = token
+        current, previous, until = validate_internal_tokens(
+            self.agent_internal_token,
+            self.agent_internal_token_previous,
+            self.agent_internal_token_previous_until,
+            now=utc_now(),
+            production=self.app_env.strip().lower() == "prod",
+        )
+        self.agent_internal_token = current
+        self.agent_internal_token_previous = previous
+        self.agent_internal_token_previous_until = until
         java_url = self.java_base_url.strip().rstrip("/")
         if java_url:
             parsed = urlparse(java_url)
@@ -168,6 +176,7 @@ class Settings(BaseSettings):
         if isinstance(java_timeout, bool) or not isinstance(java_timeout, (int, float)) or not 0 < float(java_timeout) <= 30:
             raise ValueError("JAVA_TIMEOUT_SECONDS 必须在 0 到 30 秒之间")
         self._check_postgres_timeouts()
+        self._check_memory_database()
         self._check_contract_review()
         self._check_runtime_mode()
         validate_runtime_budget(self, self.knowledge_qa_worker_join_seconds)
@@ -188,6 +197,10 @@ class Settings(BaseSettings):
         request_budget = self.postgres_request_budget_ms
         if type(request_budget) is not int or not statement <= request_budget <= 30_000:
             raise ValueError("POSTGRES_REQUEST_BUDGET_MS 不能小于单条 SQL 上限，也不能大于 30000 毫秒")
+
+    def _check_memory_database(self) -> None:
+        # 空白表示未单独指定，连接时回退 POSTGRES_DB。不能把空白写成空的 dbname。
+        self.postgres_memory_db = str(self.postgres_memory_db).strip()
 
     def _check_contract_review(self) -> None:
         if type(self.contract_review_model_enabled) is not bool:

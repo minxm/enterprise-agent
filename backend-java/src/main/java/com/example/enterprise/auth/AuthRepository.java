@@ -48,7 +48,7 @@ public class AuthRepository {
 
     public Optional<StoredUser> findUserByLogin(String loginName) {
         return jdbc.query("""
-                select id, tenant_id, login_name, display_name, status, password_hash
+                select id, tenant_id, login_name, display_name, status, password_hash, token_version
                 from business.app_user
                 where login_name = ?
                 """, (rs, rowNum) -> new StoredUser(
@@ -57,12 +57,13 @@ public class AuthRepository {
                 rs.getString("login_name"),
                 rs.getString("display_name"),
                 rs.getString("status"),
-                rs.getString("password_hash")), loginName).stream().findFirst();
+                rs.getString("password_hash"),
+                rs.getInt("token_version")), loginName).stream().findFirst();
     }
 
     public Optional<StoredUser> findUserById(UUID userId) {
         return jdbc.query("""
-                select id, tenant_id, login_name, display_name, status, password_hash
+                select id, tenant_id, login_name, display_name, status, password_hash, token_version
                 from business.app_user
                 where id = ?
                 """, (rs, rowNum) -> new StoredUser(
@@ -71,7 +72,24 @@ public class AuthRepository {
                 rs.getString("login_name"),
                 rs.getString("display_name"),
                 rs.getString("status"),
-                rs.getString("password_hash")), userId).stream().findFirst();
+                rs.getString("password_hash"),
+                rs.getInt("token_version")), userId).stream().findFirst();
+    }
+
+    public int incrementTokenVersion(UUID userId, UUID tenantId) {
+        if (userId == null || tenantId == null) {
+            return 0;
+        }
+        return jdbc.update("""
+                update business.app_user
+                set token_version = token_version + 1,
+                    updated_at = now()
+                where id = ?
+                  and tenant_id = ?
+                  and status = 'active'
+                  and token_version >= 0
+                  and token_version < 2147483647
+                """, userId, tenantId);
     }
 
     public record StoredUser(
@@ -80,6 +98,7 @@ public class AuthRepository {
             String loginName,
             String displayName,
             String status,
-            String passwordHash) {
+            String passwordHash,
+            int tokenVersion) {
     }
 }

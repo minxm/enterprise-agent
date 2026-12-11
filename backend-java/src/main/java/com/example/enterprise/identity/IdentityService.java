@@ -15,7 +15,7 @@ import java.util.Map;
 import java.util.UUID;
 
 @Service
-@Profile({"dev", "prod"})
+@Profile({"dev", "prod", "bootstrap-account"})
 public class IdentityService {
 
     private static final Map<String, String> ROLE_NAMES = Map.of(

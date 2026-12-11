@@ -47,6 +47,30 @@ def build_agent_conninfo(settings: Settings) -> str:
     )
 
 
+def memory_database_name(settings: Settings) -> str:
+    """Return the Memory database. A blank POSTGRES_MEMORY_DB uses POSTGRES_DB."""
+    chosen = str(getattr(settings, "postgres_memory_db", "")).strip()
+    if not chosen:
+        chosen = str(settings.postgres_db).strip()
+    return chosen
+
+
+def build_memory_conninfo(settings: Settings) -> str:
+    return build_conninfo(
+        settings.postgres_host,
+        settings.postgres_port,
+        memory_database_name(settings),
+        settings.agent_app_user,
+        settings.agent_app_password,
+    )
+
+
+def _pool_label(application_name: str | None) -> str:
+    if application_name and ";pool=" in application_name:
+        return application_name.rsplit(";pool=", 1)[1]
+    return "agent"
+
+
 def _public_error(prefix: str, exc: Exception, secret: str) -> RuntimeError:
     message = str(exc)
     if secret:
@@ -107,7 +131,8 @@ class PostgresResources:
                     reject_superuser(connection)
                     observed = read_session_budget(connection)
                 logger.info(
-                    "数据库会话时限 pool=agent statement_timeout_ms=%s lock_timeout_ms=%s idle_in_transaction_timeout_ms=%s",
+                    "数据库会话时限 pool=%s statement_timeout_ms=%s lock_timeout_ms=%s idle_in_transaction_timeout_ms=%s",
+                    _pool_label(self.application_name),
                     observed[0],
                     observed[1],
                     observed[2],

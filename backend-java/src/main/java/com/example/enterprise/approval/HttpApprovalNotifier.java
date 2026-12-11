@@ -1,6 +1,8 @@
 package com.example.enterprise.approval;
 
 import com.example.enterprise.config.AgentServiceProperties;
+import com.example.enterprise.integration.agent.AgentServiceException;
+import com.example.enterprise.internal.InternalTokenAuthenticator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
@@ -51,11 +53,16 @@ public class HttpApprovalNotifier implements ApprovalNotifier {
         return post(RESUME_PATH, tenantId, requestedBy, approvalId);
     }
 
-    private String post(String path, UUID tenantId, UUID requestedBy, UUID approvalId) {
-        String token = properties.getInternalToken() == null ? "" : properties.getInternalToken().trim();
-        if (token.isEmpty()) {
+    private String currentToken() {
+        try {
+            return InternalTokenAuthenticator.outboundCurrent(properties);
+        } catch (AgentServiceException exception) {
             throw new ApprovalException(org.springframework.http.HttpStatus.BAD_GATEWAY, "Agent 未配置");
         }
+    }
+
+    private String post(String path, UUID tenantId, UUID requestedBy, UUID approvalId) {
+        String token = currentToken();
         String ticket = tickets.issue(tenantId, requestedBy);
         String required = START_PATH.equals(path) ? "approval_required" : "run_completed";
         try {

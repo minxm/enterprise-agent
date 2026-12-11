@@ -1,10 +1,13 @@
 package com.example.enterprise.config;
 
+import com.example.enterprise.internal.InternalTokenAuthenticator;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import java.time.Clock;
 import java.time.Duration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.web.client.RestClient;
@@ -12,6 +15,11 @@ import org.springframework.web.client.RestClient;
 @Configuration
 @EnableConfigurationProperties(AgentServiceProperties.class)
 public class RestClientConfig {
+
+    @Bean
+    InternalTokenAuthenticator internalTokenAuthenticator(AgentServiceProperties properties, Environment environment) {
+        return InternalTokenAuthenticator.load(properties, Clock.systemUTC(), environment.matchesProfiles("prod"));
+    }
 
     @Bean
     RestClient agentRestClient(AgentServiceProperties properties) {

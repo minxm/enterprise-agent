@@ -40,3 +40,5 @@ agent:
     knowledge-ingestion-status-path: /internal/v1/knowledge/ingestions/{fileId}
     stream-read-timeout: 60s
     internal-token: ${AGENT_INTERNAL_TOKEN:}
+    internal-token-previous: ${AGENT_INTERNAL_TOKEN_PREVIOUS:}
+    internal-token-previous-until: ${AGENT_INTERNAL_TOKEN_PREVIOUS_UNTIL:}

@@ -1,0 +1,7 @@
+# 只给 AcceptanceAccountApplication 使用。这里的地址不会覆盖 dev 或 prod 的业务数据源。
+enterprise:
+  bootstrap:
+    datasource:
+      url: jdbc:postgresql://${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
+      username: business_app
+      password: ${BUSINESS_APP_PASSWORD}

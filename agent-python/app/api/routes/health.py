@@ -36,8 +36,9 @@ async def inspect_readiness(app: object) -> dict[str, object]:
     postgres = await _postgres_state()
     redis = await _redis_state()
     checkpointer = await _checkpointer_state()
+    memory_database = await _memory_database_state()
     memory_ready = isinstance(getattr(getattr(app, "state", None), "memory", None), MemoryService)
-    memory = "ok" if memory_ready and postgres == "ok" else "unavailable"
+    memory = "ok" if memory_ready and memory_database == "ok" else "unavailable"
     checks = (postgres, redis, checkpointer, memory)
     return {
         "status": "ready" if all(item == "ok" for item in checks) else "not_ready",
@@ -55,6 +56,17 @@ async def _postgres_state() -> str:
         return "unavailable"
     try:
         await postgres.probe()
+    except Exception:
+        return "unavailable"
+    return "ok"
+
+
+async def _memory_database_state() -> str:
+    memory = infra.memory
+    if memory is None or memory.pool is None:
+        return "unavailable"
+    try:
+        await memory.probe()
     except Exception:
         return "unavailable"
     return "ok"

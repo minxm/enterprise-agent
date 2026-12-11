@@ -33,6 +33,8 @@ agent:
   service:
     base-url: ${AGENT_SERVICE_BASE_URL}
     internal-token: ${AGENT_INTERNAL_TOKEN:}
+    internal-token-previous: ${AGENT_INTERNAL_TOKEN_PREVIOUS:}
+    internal-token-previous-until: ${AGENT_INTERNAL_TOKEN_PREVIOUS_UNTIL:}
 
 logging:
   level:

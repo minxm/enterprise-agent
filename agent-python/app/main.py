@@ -16,6 +16,7 @@ from app.clients.java_backend.client import JavaBackendClient
 from app.memory.service import MemoryService
 from app.core.config import settings
 from app.core.errors import install_exception_handlers
+from app.core.internal_tokens import outbound_internal_token
 from app.core.logging_config import configure_logging
 from app.core.runtime_budget import validate_runtime_budget
 from app.core.request_middleware import RequestIdMiddleware
@@ -38,6 +39,8 @@ async def _cancel_database_work_and_wait() -> int:
     pools = []
     if infra.postgres is not None and infra.postgres.pool is not None and infra.postgres.application_name:
         pools.append((infra.postgres.pool, infra.postgres.application_name))
+    if infra.memory is not None and infra.memory.pool is not None and infra.memory.application_name:
+        pools.append((infra.memory.pool, infra.memory.application_name))
     if infra.checkpoints is not None and infra.checkpoints.pool is not None and infra.checkpoints.application_name:
         pools.append((infra.checkpoints.pool, infra.checkpoints.application_name))
     for pool, name in pools:
@@ -62,23 +65,27 @@ async def lifespan(_app: FastAPI):
         await asyncio.to_thread(prepare_database, current)
         await infra.open(current)
         pool = None if infra.postgres is None else infra.postgres.pool
+        memory_pool = None if infra.memory is None else infra.memory.pool
         saver = None if infra.checkpoints is None else infra.checkpoints.saver
         if current.java_base_url and current.agent_internal_token:
             memory_grants = JavaBackendClient(
                 current.java_base_url,
-                current.agent_internal_token,
+                outbound_internal_token(current.agent_internal_token),
                 timeout=float(current.java_timeout_seconds),
             )
             _app.state.memory_grants = memory_grants
-        if pool is not None:
-            _app.state.memory = MemoryService(pool, authorization_mode=current.memory_authorization_mode)
+        if memory_pool is not None and memory_pool is not pool:
+            _app.state.memory = MemoryService(memory_pool, authorization_mode=current.memory_authorization_mode)
+        elif memory_pool is None or memory_pool is pool:
+            logger.error("Memory 连接池未独立打开，拒绝装配 Memory API")
         redis = None if infra.redis is None or not infra.redis.opened else infra.redis.client
-        if pool is not None and saver is not None and redis is not None:
+        if pool is not None and memory_pool is not None and memory_pool is not pool and saver is not None and redis is not None:
             try:
                 runtime = build_knowledge_qa_runtime(
                     current,
                     pool,
                     saver,
+                    memory_pool=memory_pool,
                     thread_lock=RedisThreadLock(redis),
                     fence_store=ThreadFenceStore(pool),
                     lease_loop=asyncio.get_running_loop(),
@@ -150,7 +157,7 @@ def _attach_knowledge_ingestion(_app: FastAPI, current) -> None:
     try:
         embedding = EmbeddingClient.from_settings(current)
         _app.state.knowledge_ingestion = KnowledgePipeline(
-            files=JavaFileClient(current.java_base_url, current.agent_internal_token, timeout=60),
+            files=JavaFileClient(current.java_base_url, outbound_internal_token(current.agent_internal_token), timeout=60),
             jobs=SqlIngestionJobStore(pool),
             ingestion=KnowledgeIngestionService(pool),
             vectorization=VectorizationService(pool, embedding),
@@ -168,7 +175,7 @@ def _attach_contract_review(_app: FastAPI, current, saver: object) -> None:
     try:
         client = ContractApprovalClient(
             current.java_base_url,
-            current.agent_internal_token,
+            outbound_internal_token(current.agent_internal_token),
             timeout=float(current.java_timeout_seconds),
         )
         pool = None if infra.postgres is None else infra.postgres.pool

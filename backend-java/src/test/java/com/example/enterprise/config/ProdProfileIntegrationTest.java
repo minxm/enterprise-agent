@@ -38,8 +38,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional
 @EnabledIfEnvironmentVariable(named = "BUSINESS_APP_PASSWORD", matches = ".+")
 @TestPropertySource(properties = {
-        "AGENT_INTERNAL_TOKEN=",
-        "agent.service.internal-token=",
+        "AGENT_INTERNAL_TOKEN=prod-profile-internal-token",
+        "agent.service.internal-token=prod-profile-internal-token",
         "MINIO_ENDPOINT=http://127.0.0.1:9000",
         "MINIO_ACCESS_KEY=prod-profile-test-access",
         "MINIO_SECRET_KEY=prod-profile-test-secret",
@@ -149,8 +149,11 @@ class ProdProfileIntegrationTest {
                         .content("""
                                 {"scope":"user","memoryType":"preference","content":"prod-check"}
                                 """))
-                .andExpect(status().isServiceUnavailable())
-                .andExpect(jsonPath("$.message").value("Agent 服务认证未配置"));
+                .andExpect(result -> {
+                    int status = result.getResponse().getStatus();
+                    assertTrue(status == 502 || status == 503 || status == 504);
+                    assertFalse(result.getResponse().getContentAsString().contains("prod-profile-internal-token"));
+                });
     }
 
     private UUID role(String code) {

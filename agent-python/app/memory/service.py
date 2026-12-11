@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -36,7 +37,9 @@ from app.persistence.postgres import memory_transaction
 
 logger = logging.getLogger(__name__)
 
+_CREATE_ACTIONS = frozenset({"memory_create_user", "memory_create_tenant"})
 _SOURCE = "user_explicit"
+_BOUND_CREATE_IDS: weakref.WeakKeyDictionary[object, UUID] = weakref.WeakKeyDictionary()
 _CONFIDENCE = Decimal("1.00")
 _SCOPES = frozenset({"user", "tenant"})
 _TYPES = frozenset({"preference", "format", "work_scope", "organization_practice"})
@@ -130,34 +133,70 @@ class MemoryService:
         digest = _digest(text)
         try:
             with _transaction(self._pool, ctx, self._authorization_mode) as connection:
-                row = connection.execute(
-                    f"""
-                    insert into agent.memory_item (
-                        tenant_id, user_id, scope, memory_type, content, source,
-                        source_conversation_id, confidence, status, created_by,
-                        version, metadata, content_sha256, expires_at
-                    ) values (
-                        %s, %s, %s, %s, %s, %s,
-                        %s, %s, 'active', %s,
-                        1, %s, %s, %s
-                    )
-                    returning {_COLUMNS}
-                    """,
-                    (
-                        ctx.tenant_id,
-                        user_id,
-                        scope,
-                        memory_type,
-                        text,
-                        _SOURCE,
-                        conversation_id,
-                        _CONFIDENCE,
-                        ctx.actor_id,
-                        Jsonb({}),
-                        digest,
-                        expires_at,
-                    ),
-                ).fetchone()
+                if self._authorization_mode == "grant":
+                    bound_id = _BOUND_CREATE_IDS.get(connection)
+                    if type(bound_id) is not UUID:
+                        raise MemoryAccessError("授权材料不完整")
+                    row = connection.execute(
+                        f"""
+                        insert into agent.memory_item (
+                            id, tenant_id, user_id, scope, memory_type, content, source,
+                            source_conversation_id, confidence, status, created_by,
+                            version, metadata, content_sha256, expires_at
+                        ) values (
+                            %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, 'active', %s,
+                            1, %s, %s, %s
+                        )
+                        returning {_COLUMNS}
+                        """,
+                        (
+                            bound_id,
+                            ctx.tenant_id,
+                            user_id,
+                            scope,
+                            memory_type,
+                            text,
+                            _SOURCE,
+                            conversation_id,
+                            _CONFIDENCE,
+                            ctx.actor_id,
+                            Jsonb({}),
+                            digest,
+                            expires_at,
+                        ),
+                    ).fetchone()
+                    if row is None or row[0] != bound_id:
+                        raise MemoryAccessError("授权上下文与票据不一致")
+                else:
+                    row = connection.execute(
+                        f"""
+                        insert into agent.memory_item (
+                            tenant_id, user_id, scope, memory_type, content, source,
+                            source_conversation_id, confidence, status, created_by,
+                            version, metadata, content_sha256, expires_at
+                        ) values (
+                            %s, %s, %s, %s, %s, %s,
+                            %s, %s, 'active', %s,
+                            1, %s, %s, %s
+                        )
+                        returning {_COLUMNS}
+                        """,
+                        (
+                            ctx.tenant_id,
+                            user_id,
+                            scope,
+                            memory_type,
+                            text,
+                            _SOURCE,
+                            conversation_id,
+                            _CONFIDENCE,
+                            ctx.actor_id,
+                            Jsonb({}),
+                            digest,
+                            expires_at,
+                        ),
+                    ).fetchone()
                 record = _record(row)
                 _audit(connection, ctx, record.id, "create", record.content_sha256)
                 return record
@@ -426,16 +465,21 @@ def _authorized_transaction(pool: ConnectionPool, ctx: MemoryAccessContext, auth
         allow_tenant_read=ctx.allow_tenant_read,
         allow_tenant_write=ctx.allow_tenant_write,
     ) as connection:
-        _consume_grant(connection, ctx)
+        bound = _consume_grant(connection, ctx)
+        if bound is not None:
+            _BOUND_CREATE_IDS[connection] = bound
         from app.persistence.sql_budget import controlled_statement_sleep
 
-        controlled_statement_sleep(connection, "DAY101_RECALL_SLEEP_SECONDS")
-        yield connection
+        try:
+            controlled_statement_sleep(connection, "DAY101_RECALL_SLEEP_SECONDS")
+            yield connection
+        finally:
+            _BOUND_CREATE_IDS.pop(connection, None)
 
 
-def _consume_grant(connection: Connection, ctx: MemoryAccessContext) -> None:
+def _consume_grant(connection: Connection, ctx: MemoryAccessContext) -> UUID | None:
     if ctx.grant_id is None:
-        return
+        return None
     if ctx.caller_proof is None:
         raise MemoryAccessError("授权材料不完整")
     try:
@@ -452,8 +496,29 @@ def _consume_grant(connection: Connection, ctx: MemoryAccessContext) -> None:
         from auth.current_context()
         """
     ).fetchone()
+    if ctx.action in _CREATE_ACTIONS:
+        if row is None or ctx.memory_id is not None or not _same_create_source(ctx, row):
+            raise MemoryAccessError("授权上下文与票据不一致")
+        bound = row[6]
+        if type(bound) is not UUID:
+            raise MemoryAccessError("授权材料不完整")
+        return bound
     if row is None or not _same_context(ctx, row):
         raise MemoryAccessError("授权上下文与票据不一致")
+    return None
+
+
+def _same_create_source(ctx: MemoryAccessContext, row: tuple[object, ...] | None) -> bool:
+    return (
+        row is not None
+        and row[0] == ctx.tenant_id
+        and row[1] == ctx.actor_id
+        and row[2] == ctx.action
+        and row[3] == ctx.scope
+        and row[4] == ctx.allow_tenant_read
+        and row[5] == ctx.allow_tenant_write
+        and row[7] == ctx.expected_version
+    )
 
 
 def _same_context(ctx: MemoryAccessContext, row: tuple[object, ...]) -> bool:

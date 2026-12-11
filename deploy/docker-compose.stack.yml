@@ -128,10 +128,11 @@ services:
       AGENT_DISABLE_DOTENV: "1"
       APP_ENV: prod
       ENTERPRISE_INFRA_ENABLED: "true"
-      MEMORY_AUTHORIZATION_MODE: legacy
+      MEMORY_AUTHORIZATION_MODE: grant
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_MEMORY_DB: day119_memory_grant_accept
       AGENT_APP_USER: agent_app
       AGENT_APP_PASSWORD: ${AGENT_APP_PASSWORD:?AGENT_APP_PASSWORD is required}
       AGENT_MIGRATOR_USER: agent_migrator
@@ -139,6 +140,8 @@ services:
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
       AGENT_INTERNAL_TOKEN: ${AGENT_INTERNAL_TOKEN:?AGENT_INTERNAL_TOKEN is required}
+      AGENT_INTERNAL_TOKEN_PREVIOUS: ${AGENT_INTERNAL_TOKEN_PREVIOUS:-}
+      AGENT_INTERNAL_TOKEN_PREVIOUS_UNTIL: ${AGENT_INTERNAL_TOKEN_PREVIOUS_UNTIL:-}
       JAVA_BASE_URL: http://java:8080
       SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
       SILICONFLOW_BASE_URL: https://api.siliconflow.cn/v1
@@ -165,6 +168,8 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+    env_file:
+      - ./stack.auth.env
     environment:
       SPRING_PROFILES_ACTIVE: prod
       POSTGRES_HOST: postgres
@@ -181,7 +186,9 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       AGENT_SERVICE_BASE_URL: http://python:8000
       AGENT_INTERNAL_TOKEN: ${AGENT_INTERNAL_TOKEN:?AGENT_INTERNAL_TOKEN is required}
-      ENTERPRISE_MEMORY_AUTHORIZATION_MODE: legacy
+      AGENT_INTERNAL_TOKEN_PREVIOUS: ${AGENT_INTERNAL_TOKEN_PREVIOUS:-}
+      AGENT_INTERNAL_TOKEN_PREVIOUS_UNTIL: ${AGENT_INTERNAL_TOKEN_PREVIOUS_UNTIL:-}
+      ENTERPRISE_MEMORY_AUTHORIZATION_MODE: grant
     ports:
       - "127.0.0.1:${JAVA_PORT:?JAVA_PORT is required}:8080"
     healthcheck:

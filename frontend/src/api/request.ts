@@ -116,15 +116,15 @@ request.interceptors.response.use(
   (response) => response,
   (error: AxiosError<unknown>) => {
     const requestError = toRequestError(error);
-    if (error.response?.status === 401 && !isLoginRequest(error.config?.url)) {
+    if (error.response?.status === 401 && !isSessionBoundaryRequest(error.config?.url)) {
       expireAccessToken();
     }
     return Promise.reject(requestError);
   },
 );
 
-function isLoginRequest(url: string | undefined): boolean {
-  return typeof url === 'string' && url.includes('/api/auth/login');
+function isSessionBoundaryRequest(url: string | undefined): boolean {
+  return typeof url === 'string' && (url.includes('/api/auth/login') || url.includes('/api/auth/logout'));
 }
 
 function toRequestError(error: AxiosError<unknown>): RequestError {

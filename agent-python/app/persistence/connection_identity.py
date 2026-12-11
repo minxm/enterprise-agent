@@ -17,7 +17,8 @@ from psycopg import Connection
 SERVICE_NAME = "ea.py"
 POOL_AGENT = "agent"
 POOL_CHECKPOINT = "checkpoint"
-_POOLS = frozenset({POOL_AGENT, POOL_CHECKPOINT})
+POOL_MEMORY = "memory"
+_POOLS = frozenset({POOL_AGENT, POOL_CHECKPOINT, POOL_MEMORY})
 _BUILD = re.compile(r"[A-Za-z0-9._-]{1,7}")
 _INSTANCE = re.compile(r"[0-9a-f]{12}")
 _APPLICATION_NAME_LIMIT = 63
@@ -26,7 +27,7 @@ _process_identity: ConnectionIdentity | None = None
 
 
 class ConnectionIdentity:
-    """One process label. Both pools share its instance id and mode."""
+    """One process label. All pools share its instance id and mode."""
 
     def __init__(self, authorization_mode: str, build_version: object, instance_id: str | None = None) -> None:
         mode = str(authorization_mode).strip().lower()

@@ -10,6 +10,7 @@ from app.persistence import connection_identity as identity
 from app.persistence.connection_identity import (
     POOL_AGENT,
     POOL_CHECKPOINT,
+    POOL_MEMORY,
     ConnectionIdentity,
     normalize_build_version,
     require_application_name,
@@ -74,6 +75,17 @@ def test_missing_or_unusable_build_is_unknown_and_not_truncated():
     assert normalize_build_version("  ") == "unknown"
     assert normalize_build_version("release/1.2.3-long") == "unknown"
     assert ConnectionIdentity("legacy", "release/1.2.3-long", "0123456789ab").build_version == "unknown"
+
+
+def test_memory_pool_name_is_explicit_and_within_the_limit():
+    label = ConnectionIdentity("legacy", "unknown", "0123456789ab")
+    name = label.application_name(POOL_MEMORY)
+    assert name == "ea.py;id=0123456789ab;auth=legacy;build=unknown;pool=memory"
+    assert len(name.encode("ascii")) <= 63
+    assert name != label.application_name(POOL_AGENT)
+    assert name != label.application_name(POOL_CHECKPOINT)
+    with pytest.raises(ValueError, match="连接池名称不合法"):
+        label.application_name("business")
 
 
 def test_illegal_mode_is_rejected_and_not_rewritten_as_grant():

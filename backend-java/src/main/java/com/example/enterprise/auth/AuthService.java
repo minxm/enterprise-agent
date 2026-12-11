@@ -48,9 +48,20 @@ public class AuthService {
         }
         AuthRepository.StoredUser stored = user.get();
         return new LoginView(
-                tokens.issue(stored.id(), stored.tenantId()),
+                tokens.issue(stored.id(), stored.tenantId(), stored.tokenVersion()),
                 new UserView(stored.id(), stored.loginName(), stored.displayName(), stored.status()),
                 tenant.get());
+    }
+
+    @Transactional
+    public void logout(AuthenticatedUser current) {
+        if (current == null || current.userId() == null || current.tenantId() == null) {
+            throw new IdentityException(HttpStatus.UNAUTHORIZED, "未认证");
+        }
+        repository.applyTenant(current.tenantId());
+        if (repository.incrementTokenVersion(current.userId(), current.tenantId()) != 1) {
+            throw new IdentityException(HttpStatus.CONFLICT, "登出未能撤销凭证");
+        }
     }
 
     @Transactional
@@ -63,10 +74,13 @@ public class AuthService {
         Optional<AuthRepository.StoredUser> user = repository.findUserById(tokenUser.userId());
         if (user.isEmpty()
                 || !"active".equals(user.get().status())
-                || !user.get().tenantId().equals(tokenUser.tenantId())) {
+                || !user.get().tenantId().equals(tokenUser.tenantId())
+                || user.get().tokenVersion() != tokenUser.tokenVersion()) {
             return Optional.empty();
         }
-        return Optional.of(new AuthenticatedUser(user.get().id(), user.get().tenantId(), user.get().loginName()));
+        AuthRepository.StoredUser stored = user.get();
+        return Optional.of(new AuthenticatedUser(
+                stored.id(), stored.tenantId(), stored.loginName(), stored.tokenVersion()));
     }
 
     private static boolean isBlank(String value) {

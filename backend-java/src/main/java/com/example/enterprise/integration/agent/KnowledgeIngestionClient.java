@@ -2,6 +2,7 @@ package com.example.enterprise.integration.agent;
 
 import com.example.enterprise.common.request.RequestIds;
 import com.example.enterprise.config.AgentServiceProperties;
+import com.example.enterprise.internal.InternalTokenAuthenticator;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -65,11 +66,7 @@ public class KnowledgeIngestionClient {
     }
 
     private String requiredToken() {
-        String token = properties.getInternalToken();
-        if (token == null || token.isBlank()) {
-            throw new AgentServiceException(HttpStatus.SERVICE_UNAVAILABLE, "Agent 服务认证未配置");
-        }
-        return token;
+        return InternalTokenAuthenticator.outboundCurrent(properties);
     }
 
     private static AgentKnowledgeStatus readStatus(int status, AgentKnowledgeStatus body, UUID fileId) {

@@ -1,14 +1,11 @@
 package com.example.enterprise.internal;
 
 import com.example.enterprise.common.response.ApiResponse;
-import com.example.enterprise.config.AgentServiceProperties;
 import com.example.enterprise.integration.agent.AgentServiceException;
 import com.example.enterprise.internal.MemoryTicketStore.BoundClaim;
 import com.example.enterprise.internal.MemoryTicketStore.BoundRedeem;
 import com.example.enterprise.internal.MemoryTicketStore.Claim;
 import jakarta.servlet.http.HttpServletRequest;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.UUID;
 import org.springframework.context.annotation.Profile;
@@ -31,11 +28,11 @@ public class InternalMemoryTicketController {
     public static final String TICKET_HEADER = "X-Memory-Ticket";
 
     private final MemoryTicketStore tickets;
-    private final AgentServiceProperties properties;
+    private final InternalTokenAuthenticator tokens;
 
-    public InternalMemoryTicketController(MemoryTicketStore tickets, AgentServiceProperties properties) {
+    public InternalMemoryTicketController(MemoryTicketStore tickets, InternalTokenAuthenticator tokens) {
         this.tickets = tickets;
-        this.properties = properties;
+        this.tokens = tokens;
     }
 
     @GetMapping("/redeem")
@@ -46,7 +43,7 @@ public class InternalMemoryTicketController {
         if (!request.getParameterMap().isEmpty()) {
             throw new AgentServiceException(HttpStatus.BAD_REQUEST, "请求参数不合法");
         }
-        if (!tokenMatches(token) || ticket == null || ticket.isBlank()) {
+        if (!tokens.accepts(token) || ticket == null || ticket.isBlank()) {
             throw new AgentServiceException(HttpStatus.UNAUTHORIZED, "未认证");
         }
         BoundRedeem bound = tickets.redeemBound(ticket);
@@ -59,16 +56,6 @@ public class InternalMemoryTicketController {
         Claim claim = tickets.consume(ticket)
                 .orElseThrow(() -> new AgentServiceException(HttpStatus.UNAUTHORIZED, "未认证"));
         return ApiResponse.success(MemoryTicketView.from(claim));
-    }
-
-    private boolean tokenMatches(String provided) {
-        String expected = properties.getInternalToken() == null ? "" : properties.getInternalToken();
-        byte[] expectedBytes = expected.getBytes(StandardCharsets.UTF_8);
-        byte[] providedBytes = (provided == null ? "" : provided).getBytes(StandardCharsets.UTF_8);
-        if (expectedBytes.length == 0 || expectedBytes.length != providedBytes.length) {
-            return false;
-        }
-        return MessageDigest.isEqual(expectedBytes, providedBytes);
     }
 
     public record MemoryTicketView(

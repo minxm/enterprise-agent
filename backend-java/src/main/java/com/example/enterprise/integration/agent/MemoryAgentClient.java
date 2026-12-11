@@ -4,6 +4,7 @@ import com.example.enterprise.agentgateway.MemoryPage;
 import com.example.enterprise.agentgateway.MemoryView;
 import com.example.enterprise.common.request.RequestIds;
 import com.example.enterprise.config.AgentServiceProperties;
+import com.example.enterprise.internal.InternalTokenAuthenticator;
 import com.example.enterprise.config.MemoryAuthorizationMode;
 import com.example.enterprise.config.MemoryAuthorizationProperties;
 import com.example.enterprise.internal.InternalMemoryTicketController;
@@ -327,10 +328,7 @@ public class MemoryAgentClient {
             java.util.function.Function<UriBuilder, UriBuilder> query,
             String memoryTicket,
             Class<T> type) {
-        String token = properties.getInternalToken();
-        if (token == null || token.isBlank()) {
-            throw new AgentServiceException(HttpStatus.SERVICE_UNAVAILABLE, "Agent 服务认证未配置");
-        }
+        String token = InternalTokenAuthenticator.outboundCurrent(properties);
         try {
             var spec = agentRestClient.method(org.springframework.http.HttpMethod.valueOf(method))
                     .uri(builder -> {

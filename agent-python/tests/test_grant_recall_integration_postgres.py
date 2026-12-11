@@ -534,6 +534,17 @@ def test_concurrent_recall_has_one_winner(grant_db):
 
 
 def test_concurrent_create_does_not_write_twice(grant_db):
+    with _admin(grant_db) as admin:
+        source = admin.execute(
+            """
+            select p.prosrc
+            from pg_proc p
+            join pg_namespace n on n.oid = p.pronamespace
+            where n.nspname = 'auth' and p.proname = 'consume_grant'
+            """
+        ).fetchone()[0]
+    if "gen_random_uuid" not in source:
+        pytest.skip("it_day105 仍是 004 的 consume_grant，未应用 011；Grant 创建缺少绑定 ID 时会失败关闭")
     tenant, actor = uuid4(), uuid4()
     service = MemoryService(grant_db.pool, authorization_mode="grant")
     with _authorizer(grant_db) as authorizer, _admin(grant_db) as admin:
@@ -652,9 +663,13 @@ def _one(events: list[dict[str, object]], kind: str, status: str) -> dict[str, o
 
 
 def _seed_user_memory(service, authorizer, tenant, actor, content):
-    issued = _issue(authorizer, tenant, actor, action="memory_create_user", scope="user", read=False, write=False)
-    return service.create(
-        _create_context(tenant, actor, issued),
+    # This isolated database stops at authorization 005/010 and still uses GUC
+    # policies. 011 is not applied there, so a Grant create now fails closed.
+    # Seeding stays on the legacy path; the tests below still consume list grants.
+    del authorizer
+    legacy = MemoryService(service._pool)
+    return legacy.create(
+        MemoryAccessContext.for_trusted_caller(tenant_id=tenant, actor_id=actor),
         scope="user",
         memory_type="preference",
         content=content,

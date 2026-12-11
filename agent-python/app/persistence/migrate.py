@@ -15,7 +15,13 @@ from psycopg import Connection, OperationalError
 from psycopg.errors import InsufficientPrivilege
 
 from app.core.config import Settings
-from app.persistence.postgres import _public_error, build_agent_conninfo, reject_superuser
+from app.persistence.postgres import (
+    _public_error,
+    build_agent_conninfo,
+    build_memory_conninfo,
+    memory_database_name,
+    reject_superuser,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +80,10 @@ def prepare_database(settings: Settings) -> None:
     """开发环境沿用启动时迁移。生产环境只核对已有版本，不执行 SQL 脚本。"""
     if settings.app_env == "prod":
         assert_schema_ready(settings)
-        return
-    apply_migrations(settings)
+    else:
+        apply_migrations(settings)
+    if settings.memory_authorization_mode == "grant":
+        assert_memory_authorization_ready(settings)
 
 
 def assert_schema_ready(settings: Settings) -> None:
@@ -105,6 +113,66 @@ def assert_schema_ready(settings: Settings) -> None:
         if not expected or not expected.issubset(applied):
             raise RuntimeError("数据库未完成迁移")
         logger.info("agent schema 兼容，未执行迁移")
+    finally:
+        connection.close()
+
+
+def assert_memory_authorization_ready(settings: Settings) -> None:
+    """Grant mode checks the Memory database. Legacy does not open it.
+
+    Business migration versions do not prove that auth.consume_grant exists.
+    This reads the catalog only. It does not issue, consume, or revoke a grant.
+    """
+    if settings.memory_authorization_mode != "grant":
+        return
+    if settings.agent_app_user != "agent_app":
+        raise RuntimeError("Memory 授权库未就绪")
+    database = memory_database_name(settings)
+    if not settings.postgres_host or not database or not settings.agent_app_password:
+        raise RuntimeError("Memory 授权库未就绪")
+    try:
+        connection = Connection.connect(
+            build_memory_conninfo(settings),
+            options="-c search_path=agent",
+        )
+    except OperationalError as exc:
+        raise _public_error("Memory 授权库未就绪", exc, settings.agent_app_password) from exc
+    try:
+        reject_superuser(connection)
+        identity = connection.execute("select current_user").fetchone()
+        if identity is None or identity[0] != "agent_app":
+            raise RuntimeError("Memory 授权库未就绪")
+        row = connection.execute(
+            """
+            select
+                case
+                    when consume.oid is null then false
+                    else has_function_privilege(current_user, consume.oid, 'EXECUTE')
+                end,
+                case
+                    when context.oid is null then false
+                    else has_function_privilege(current_user, context.oid, 'EXECUTE')
+                end,
+                to_regclass('agent.memory_item') is not null,
+                to_regclass('agent.memory_audit') is not null,
+                coalesce(consume.prosrc, '') like '%gen_random_uuid%'
+            from (select 1) as probe
+            left join pg_proc as consume
+                on consume.oid = to_regprocedure('auth.consume_grant(uuid,text)')
+            left join pg_proc as context
+                on context.oid = to_regprocedure('auth.current_context()')
+            """
+        ).fetchone()
+        if row is None or not all(bool(item) for item in row):
+            raise RuntimeError("Memory 授权库未就绪")
+        logger.info(
+            "memory authorization schema 兼容 separate=%s",
+            database != str(settings.postgres_db).strip(),
+        )
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise _public_error("Memory 授权库未就绪", exc, settings.agent_app_password) from exc
     finally:
         connection.close()
 

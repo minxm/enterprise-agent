@@ -37,6 +37,7 @@ copy stack.env.example stack.env
 - `POSTGRES_DB`、`POSTGRES_USER` 和各口令
 - `MINIO_ROOT_USER`、`MINIO_ROOT_PASSWORD`、`MINIO_BUCKET`
 - `JWT_SECRET`（至少 32 字节）、`AGENT_INTERNAL_TOKEN`
+- `AGENT_INTERNAL_TOKEN_PREVIOUS` 和 `AGENT_INTERNAL_TOKEN_PREVIOUS_UNTIL` 只在轮换窗口填写，格式见 [内部 Token 轮换](internal-token-rotation.md)
 - `SILICONFLOW_API_KEY`：只写在这份忽略文件里。留空时服务可以启动，向量和聊天调用会失败
 
 `PYTHON_PORT` 不再被 Compose 读取。

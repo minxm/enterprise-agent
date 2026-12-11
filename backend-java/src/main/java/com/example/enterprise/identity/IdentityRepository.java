@@ -15,7 +15,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 @Repository
-@Profile({"dev", "prod"})
+@Profile({"dev", "prod", "bootstrap-account"})
 public class IdentityRepository {
 
     private final JdbcTemplate jdbc;
@@ -46,6 +46,28 @@ public class IdentityRepository {
                 rs.getString("name"),
                 rs.getString("status")), id);
         return rows.stream().findFirst();
+    }
+
+    public Optional<TenantView> findTenantByCode(String code) {
+        List<TenantView> rows = jdbc.query("""
+                select id, code, name, status
+                from business.tenant
+                where code = ?
+                """, (rs, rowNum) -> new TenantView(
+                rs.getObject("id", UUID.class),
+                rs.getString("code"),
+                rs.getString("name"),
+                rs.getString("status")), code);
+        return rows.stream().findFirst();
+    }
+
+    public boolean loginNameExists(String loginName) {
+        Integer count = jdbc.queryForObject("""
+                select count(*)
+                from business.app_user
+                where login_name = ?
+                """, Integer.class, loginName);
+        return count != null && count > 0;
     }
 
     public void insertUser(UUID id, UUID tenantId, String loginName, String passwordHash, String displayName) {

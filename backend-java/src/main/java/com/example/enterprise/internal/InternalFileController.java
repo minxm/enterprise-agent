@@ -1,12 +1,10 @@
 package com.example.enterprise.internal;
 
-import com.example.enterprise.config.AgentServiceProperties;
 import com.example.enterprise.file.FileException;
 import com.example.enterprise.internal.InternalFileService.SharedFile;
 import com.example.enterprise.internal.KnowledgeFileTicketStore.FileGrant;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.UUID;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpHeaders;
@@ -29,15 +27,15 @@ public class InternalFileController {
 
     private final InternalFileService files;
     private final KnowledgeFileTicketStore tickets;
-    private final AgentServiceProperties properties;
+    private final InternalTokenAuthenticator tokens;
 
     public InternalFileController(
             InternalFileService files,
             KnowledgeFileTicketStore tickets,
-            AgentServiceProperties properties) {
+            InternalTokenAuthenticator tokens) {
         this.files = files;
         this.tickets = tickets;
-        this.properties = properties;
+        this.tokens = tokens;
     }
 
     @GetMapping("/{fileId}/content")
@@ -45,7 +43,7 @@ public class InternalFileController {
             @RequestHeader(value = TOKEN_HEADER, required = false) String token,
             @RequestHeader(value = TICKET_HEADER, required = false) String ticket,
             @PathVariable UUID fileId) {
-        if (!tokenMatches(token)) {
+        if (!tokens.accepts(token)) {
             throw new FileException(HttpStatus.UNAUTHORIZED, "未认证");
         }
         FileGrant grant = tickets.consume(ticket)
@@ -65,13 +63,4 @@ public class InternalFileController {
                 .body(file.content());
     }
 
-    private boolean tokenMatches(String provided) {
-        String expected = properties.getInternalToken() == null ? "" : properties.getInternalToken();
-        byte[] expectedBytes = expected.getBytes(StandardCharsets.UTF_8);
-        byte[] providedBytes = (provided == null ? "" : provided).getBytes(StandardCharsets.UTF_8);
-        if (expectedBytes.length == 0 || expectedBytes.length != providedBytes.length) {
-            return false;
-        }
-        return MessageDigest.isEqual(expectedBytes, providedBytes);
-    }
 }

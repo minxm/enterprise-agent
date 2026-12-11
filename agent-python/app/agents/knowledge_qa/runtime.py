@@ -10,6 +10,7 @@ from app.agents.knowledge_qa.service import KnowledgeQAService
 from app.memory.service import MemoryService
 from app.clients.java_backend.client import JavaBackendClient
 from app.core.config import Settings
+from app.core.internal_tokens import outbound_internal_token
 from app.tools.contract_query import ContractQueryTool
 from app.knowledge.embeddings import EmbeddingClient
 from app.knowledge.hybrid import HybridRetriever
@@ -50,10 +51,13 @@ def build_knowledge_qa_runtime(
     pool: object,
     checkpointer: object,
     *,
+    memory_pool: object,
     thread_lock: object | None = None,
     fence_store: object | None = None,
     lease_loop: object | None = None,
 ) -> KnowledgeQaRuntime:
+    if memory_pool is None or memory_pool is pool:
+        raise RuntimeError("Memory 连接池不能与业务连接池共用")
     embedding = EmbeddingClient.from_settings(settings)
     chat = ChatClient.from_settings(settings)
     closers: list[object] = [embedding, chat]
@@ -88,7 +92,7 @@ def build_knowledge_qa_runtime(
     if settings.java_base_url and settings.agent_internal_token:
         backend = JavaBackendClient(
             settings.java_base_url,
-            settings.agent_internal_token,
+            outbound_internal_token(settings.agent_internal_token),
             timeout=float(settings.java_timeout_seconds),
         )
         closers.append(backend)
@@ -99,7 +103,7 @@ def build_knowledge_qa_runtime(
             rag,
             checkpointer=checkpointer,
             contract_tool=contract_tool,
-            memory=MemoryService(pool, authorization_mode=settings.memory_authorization_mode),
+            memory=MemoryService(memory_pool, authorization_mode=settings.memory_authorization_mode),
             authorization_mode=settings.memory_authorization_mode,
             thread_lock=thread_lock,
             fence_store=fence_store,

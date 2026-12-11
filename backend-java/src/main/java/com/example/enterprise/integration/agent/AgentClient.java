@@ -7,6 +7,7 @@ import com.example.enterprise.config.AgentServiceProperties;
 import com.example.enterprise.config.MemoryAuthorizationMode;
 import com.example.enterprise.config.MemoryAuthorizationProperties;
 import com.example.enterprise.internal.ActorTicketStore;
+import com.example.enterprise.internal.InternalTokenAuthenticator;
 import com.example.enterprise.internal.InternalKnowledgeQaTicketController;
 import com.example.enterprise.internal.KnowledgeQaTicketStore;
 import com.example.enterprise.internal.auth.AuthorizationGrantWriter;
@@ -129,10 +130,7 @@ public class AgentClient {
 
     public List<HistoryMessage> readKnowledgeQaHistory(
             UUID tenantId, UUID actorId, UUID conversationId, boolean allowTenantRead) {
-        String token = properties.getInternalToken();
-        if (token == null || token.isBlank()) {
-            throw new AgentServiceException(HttpStatus.SERVICE_UNAVAILABLE, "Agent 服务认证未配置");
-        }
+        String token = InternalTokenAuthenticator.outboundCurrent(properties);
         String knowledgeTicket = knowledgeTickets.issue(
                 tenantId, actorId, conversationId, KnowledgeQaTicketStore.ACTION_HISTORY, allowTenantRead);
         try {
@@ -183,10 +181,7 @@ public class AgentClient {
             boolean allowTenantRead,
             String requestId,
             HttpServletResponse servletResponse) {
-        String token = properties.getInternalToken();
-        if (token == null || token.isBlank()) {
-            throw new AgentServiceException(HttpStatus.SERVICE_UNAVAILABLE, "Agent 服务认证未配置");
-        }
+        String token = InternalTokenAuthenticator.outboundCurrent(properties);
         String actorTicket = tickets.issue(tenantId, actorId);
         String knowledgeTicket = null;
         try {

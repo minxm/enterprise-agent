@@ -7,8 +7,9 @@ import {
   ReadOutlined,
 } from '@ant-design/icons';
 import { Button, Layout, Menu } from 'antd';
+import { useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { clearAccessToken } from '../api/request';
+import { logoutFromServer } from '../auth/logout';
 import { useAppStore } from '../stores/appStore';
 
 const { Header, Sider, Content } = Layout;
@@ -25,6 +26,7 @@ const menuItems = [
 export default function MainLayout() {
   const navigate = useNavigate();
   const location = useLocation();
+  const [logoutPending, setLogoutPending] = useState(false);
   const collapsed = useAppStore((state) => state.sidebarCollapsed);
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
   const selectedKey =
@@ -32,8 +34,16 @@ export default function MainLayout() {
     '';
 
   const logout = () => {
-    clearAccessToken();
-    navigate('/login', { replace: true });
+    if (logoutPending) {
+      return;
+    }
+    setLogoutPending(true);
+    void logoutFromServer().then((result) => {
+      navigate('/login', {
+        replace: true,
+        state: result === 'revoked' ? undefined : { logoutUnconfirmed: true },
+      });
+    });
   };
 
   return (
@@ -73,7 +83,7 @@ export default function MainLayout() {
           }}
         >
           <span>Enterprise Agent</span>
-          <Button onClick={logout}>退出</Button>
+          <Button onClick={logout} disabled={logoutPending}>退出</Button>
         </Header>
         <Content style={{ margin: 24 }}>
           <Outlet />

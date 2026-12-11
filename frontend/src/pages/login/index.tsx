@@ -11,6 +11,9 @@ export default function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
   const [existingToken] = useState(() => restoreAccessToken());
+  const logoutUnconfirmed = Boolean(
+    (location.state as { logoutUnconfirmed?: boolean } | null)?.logoutUnconfirmed,
+  );
 
   if (existingToken) {
     return <Navigate to="/dashboard" replace />;
@@ -34,6 +37,9 @@ export default function LoginPage() {
     <div style={{ minHeight: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, background: '#f5f5f5' }}>
       <Card title="登录" style={{ width: 420 }}>
         <Typography.Paragraph type="secondary">使用企业账号登录。登录成功后进入刚才访问的页面。</Typography.Paragraph>
+        {logoutUnconfirmed ? (
+          <Alert type="warning" showIcon message="服务端撤销未确认，本地登录态已清除" style={{ marginBottom: 16 }} />
+        ) : null}
         {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 16 }} /> : null}
         <Form<LoginValues> layout="vertical" onFinish={(values) => void login(values)} disabled={submitting}>
           <Form.Item name="tenantCode" label="租户编码" rules={[{ required: true, message: '填写租户编码' }]}>
