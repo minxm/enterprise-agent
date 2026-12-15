@@ -114,7 +114,7 @@ final class JdbcApprovalStore implements ApprovalStore {
 
     @Override
     public List<ApprovalTask> listPending() {
-        return jdbc.query(selectTask() + " where tenant_id = ?::uuid and status = 'pending' order by created_at",
+        return jdbc.query(selectTask() + " where tenant_id = ?::uuid and status = 'pending' order by created_at desc, id desc",
                 (rs, rowNum) -> mapTask(rs), currentTenant());
     }
 
