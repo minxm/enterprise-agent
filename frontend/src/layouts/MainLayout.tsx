@@ -47,8 +47,8 @@ export default function MainLayout() {
   };
 
   return (
-    <Layout style={{ minHeight: '100%' }}>
-      <Sider collapsible collapsed={collapsed} onCollapse={setSidebarCollapsed} theme="dark">
+    <Layout className="app-shell">
+      <Sider className="app-sider" collapsible collapsed={collapsed} onCollapse={setSidebarCollapsed} theme="dark">
         <div
           style={{
             height: 64,
@@ -70,7 +70,7 @@ export default function MainLayout() {
           onClick={({ key }) => navigate(key)}
         />
       </Sider>
-      <Layout>
+      <Layout className="app-main">
         <Header
           style={{
             background: '#fff',
@@ -85,7 +85,7 @@ export default function MainLayout() {
           <span>Enterprise Agent</span>
           <Button onClick={logout} disabled={logoutPending}>退出</Button>
         </Header>
-        <Content style={{ margin: 24 }}>
+        <Content className="app-content">
           <Outlet />
         </Content>
       </Layout>

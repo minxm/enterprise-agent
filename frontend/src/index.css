@@ -8,3 +8,36 @@ body,
 body {
   font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }
+
+.app-shell.ant-layout {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app-sider.ant-layout-sider {
+  height: 100%;
+  flex: 0 0 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.app-main.ant-layout {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app-main > .ant-layout-header {
+  flex: 0 0 64px;
+}
+
+.app-content.ant-layout-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  padding: 24px;
+}
