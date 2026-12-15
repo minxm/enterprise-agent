@@ -20,13 +20,15 @@ export default function ReviewFacts({
   const matched = reviewMatchesSelection(review, expected);
   return (
     <div data-testid="stored-review">
-      <Alert
-        type={matched && review?.method === 'keyword_fallback' ? 'warning' : 'info'}
-        showIcon
-        message={reviewResultNote(matched ? review?.method : undefined)}
-        style={{ marginBottom: 12 }}
-        data-testid="review-method"
-      />
+      {matched && review?.method ? (
+        <Alert
+          type={review.method === 'keyword_fallback' || review.method === 'model_structured_partial' ? 'warning' : 'info'}
+          showIcon
+          message={reviewResultNote(review.method, review.modelReviewStatus, review.modelBatchSummary)}
+          style={{ marginBottom: 12 }}
+          data-testid="review-method"
+        />
+      ) : null}
       {!review ? <Typography.Text type="secondary">还没有已保存的审查结果。</Typography.Text> : null}
       {review && !matched ? (
         <Alert type="warning" showIcon message="审查结果与当前合同文件或版本不一致，不展示摘录。" />
@@ -43,7 +45,7 @@ export default function ReviewFacts({
           <Descriptions.Item label="风险类别">
             {review.findings.map((item) => findingCategory(item.code)).join('、') || '—'}
           </Descriptions.Item>
-          {review.method === 'model_structured' ? (
+          {review.method === 'model_structured' || review.method === 'model_structured_partial' ? (
             <Descriptions.Item label="模型结构化风险">
               {review.risks.length === 0 ? (
                 '没有通过原文校验的模型风险。'

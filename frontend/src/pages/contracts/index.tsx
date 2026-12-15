@@ -42,6 +42,7 @@ export default function ContractsPage() {
   const [reviewStatus, setReviewStatus] = useState<'unknown' | Set<string>>('unknown');
   const [listsLoading, setListsLoading] = useState(true);
   const [contractQuery, setContractQuery] = useState<ContractListQuery>({});
+  const [contractForm] = Form.useForm<ContractDraft>();
   const lock = useRef(createSubmitLock());
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -96,6 +97,7 @@ export default function ContractsPage() {
     setProgress(null);
     try {
       const saved = await uploadStoredFile(selected, setProgress);
+      contractForm.resetFields();
       setUploaded(saved);
       setRegistered(undefined);
       setPendingContractId(undefined);
@@ -141,6 +143,7 @@ export default function ContractsPage() {
         link: linkContractFile,
         load: fetchContract,
       });
+      contractForm.resetFields();
       setRegistered(contract);
       setPendingContractId(undefined);
       await loadLists();
@@ -152,6 +155,20 @@ export default function ContractsPage() {
     } finally {
       lock.current.release();
       setSubmitting(false);
+    }
+  };
+
+  const startNextRegistration = () => {
+    setUploaded(undefined);
+    setRegistered(undefined);
+    setPendingContractId(undefined);
+    setRegisterError(undefined);
+    setSelected(undefined);
+    setUploadError(undefined);
+    setProgress(undefined);
+    contractForm.resetFields();
+    if (fileInput.current) {
+      fileInput.current.value = '';
     }
   };
 
@@ -269,7 +286,7 @@ export default function ContractsPage() {
             ref={fileInput}
             type="file"
             accept={ACCEPT}
-            disabled={submitting}
+            disabled={submitting || Boolean(pendingContractId)}
             onChange={(event) => {
               const file = event.target.files?.[0];
               setSelected(file);
@@ -291,7 +308,15 @@ export default function ContractsPage() {
               <Progress percent={progress ?? 0} status="active" showInfo={progress !== null} />
             </div>
           ) : null}
-          <Button type="primary" onClick={() => void upload()} disabled={submitting || !selected || Boolean(fileProblem)}>
+          {pendingContractId ? (
+            <Alert
+              type="warning"
+              showIcon
+              message="这份文件的合同已创建，但关联尚未完成"
+              description="请先重试关联文件；完成前暂不能开始下一份，避免丢失恢复信息。"
+            />
+          ) : null}
+          <Button type="primary" onClick={() => void upload()} disabled={submitting || Boolean(pendingContractId) || !selected || Boolean(fileProblem)}>
             {submitting ? '正在处理' : '上传'}
           </Button>
           {uploaded ? (
@@ -320,32 +345,38 @@ export default function ContractsPage() {
           <Typography.Paragraph type="secondary">
             使用刚才返回的文件标识 {uploaded.id}
             {pendingContractId ? `。合同 ${pendingContractId} 已创建，再次提交只会重试关联文件。` : '。'}
+            {!registered && !pendingContractId ? '每次只登记当前这份文件；登记成功后可开始下一份。' : ''}
           </Typography.Paragraph>
           {registerError ? <Alert type="error" showIcon message={registerError} style={{ marginBottom: 16 }} /> : null}
           {registered ? (
-            <Alert
-              type="success"
-              showIcon
-              style={{ marginBottom: 16 }}
-              message="合同已登记"
-              description={
-                <Space direction="vertical" size={4}>
-                  <span>合同标识：{registered.id}</span>
-                  <span>合同编号：{registered.contractNo}</span>
-                  <span>
-                    状态：{contractStatusLabel(registered.status)}（{registered.status}）
-                  </span>
-                  <span>
-                    关联文件：
-                    {(registered.files ?? []).length === 0
-                      ? '详情里没有文件'
-                      : (registered.files ?? []).map((file) => `${file.filename}（${file.fileId}）`).join('、')}
-                  </span>
-                </Space>
-              }
-            />
+            <Space direction="vertical" size={12} style={{ display: 'flex' }}>
+              <Alert
+                type="success"
+                showIcon
+                message="本份合同已登记并关联文件"
+                description={
+                  <Space direction="vertical" size={4}>
+                    <span>合同标识：{registered.id}</span>
+                    <span>合同编号：{registered.contractNo}</span>
+                    <span>
+                      状态：{contractStatusLabel(registered.status)}（{registered.status}）
+                    </span>
+                    <span>
+                      关联文件：
+                      {(registered.files ?? []).length === 0
+                        ? '详情里没有文件'
+                        : (registered.files ?? []).map((file) => `${file.filename}（${file.fileId}）`).join('、')}
+                    </span>
+                  </Space>
+                }
+              />
+              <Button onClick={startNextRegistration} disabled={submitting}>
+                开始登记下一份合同
+              </Button>
+            </Space>
           ) : null}
-          <Form<ContractDraft>
+          {!registered ? <Form<ContractDraft>
+            form={contractForm}
             layout="vertical"
             disabled={submitting}
             initialValues={{ currency: 'CNY' }}
@@ -372,7 +403,7 @@ export default function ContractsPage() {
             <Button type="primary" htmlType="submit" disabled={submitting}>
               {submitting ? '正在提交' : pendingContractId ? '重试关联文件' : '登记并关联'}
             </Button>
-          </Form>
+          </Form> : null}
         </Card>
       ) : null}
       {listError ? <Alert type="error" showIcon message={listError} /> : null}

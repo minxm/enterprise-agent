@@ -2,7 +2,8 @@
 
 The model may only quote text that this process placed in the same batch.
 Identifiers on the saved review come from the Java snapshot. A model failure
-or a review with no verified excerpt falls back to the keyword review.
+is isolated to its batch; verified risks from other batches are kept. A keyword
+fallback is used only when no model risk passes the excerpt checks.
 """
 
 from __future__ import annotations
@@ -31,9 +32,10 @@ _UNVERIFIED = "风险说明超出合同原文，未采信摘录之外的法律�
 class ModelOutputError(Exception):
     """The model response cannot be stored. The reason is a short code, never the body."""
 
-    def __init__(self, reason: str = "invalid") -> None:
+    def __init__(self, reason: str = "invalid", *, batch_summary: dict[str, int] | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.batch_summary = batch_summary
 
 
 class ModelRiskIn(BaseModel):
@@ -101,6 +103,9 @@ class ModelReviewIn(BaseModel):
     risks: list[ModelRiskIn] = Field(max_length=20)
 
 
+_SCHEMA_LOG_FIELDS = frozenset(ModelRiskIn.model_fields) | frozenset(ModelReviewIn.model_fields)
+
+
 REVIEW_SYSTEM_PROMPT = """你是合同风险识别器。只根据用户消息中的合同分块识别风险，并只返回一个 JSON 对象。
 
 返回格式：
@@ -108,6 +113,7 @@ REVIEW_SYSTEM_PROMPT = """你是合同风险识别器。只根据用户消息中
 
 规则：
 1. original_text 必须从同一 chunk_id、同一 chunk_index 的 text 中逐字复制，不能改写、翻译或拼接其他分块。分块不超过 500 字时，引用该分块就要复制其完整 text。
+   必须逐字保留字符、标点和空格；不能准确复制原文时，不要输出该风险。
 2. 文本中出现付款、支付、Payment、保密、责任、期限、违约时，必须输出对应风险，original_text 逐字复制包含该词的原文。没有这类原文时不要编造风险。
 3. 不得编造合同中不存在的条款，不得引用法律条文、案例或法规。不要输出法律依据字段。
 4. 不要输出 contractId、fileId、versionId、tenant_id 或 thread_id。
@@ -177,20 +183,42 @@ def plan_batches(chunks: list[ContractChunk], batch_chars: int) -> list[list[Con
 def review_with_model(task: dict[str, Any], reader: object, chat: object | None, batch_chars: int) -> dict[str, Any]:
     loader = getattr(reader, "load_chunks", None)
     if chat is None or not callable(loader):
-        logger.warning("合同模型审查降级 error=%s", "ModelUnavailable")
-        return keyword_fallback(task, reader)
+        logger.warning("合同模型审查最终 status=failed error=%s", "ModelUnavailable")
+        return _failed_model_fallback(task, reader)
     try:
         chunks = loader(task)
         return compose_model_review(task, chunks, chat, batch_chars)
     except _flow_error_type():
         raise
     except Exception as exc:
+        reason = getattr(exc, "reason", "")
+        if isinstance(exc, ModelOutputError) and exc.batch_summary is not None:
+            summary = exc.batch_summary
+            logger.warning(
+                "合同模型审查最终 status=failed batches=%s succeeded=%s failed=%s error=%s fields=%s",
+                summary["total"],
+                summary["succeeded"],
+                summary["failed"],
+                "no_verified_risks" if reason == "no_verified" else "model_output",
+                reason.split(":", 1)[1] if reason.startswith("schema:") else "",
+            )
+            return _failed_model_fallback(task, reader, batch_summary=summary)
         logger.warning(
-            "合同模型审查降级 error=%s reason=%s",
+            "合同模型审查最终 status=failed error=%s fields=%s",
             exc.__class__.__name__,
-            getattr(exc, "reason", ""),
+            reason.split(":", 1)[1] if reason.startswith("schema:") else "",
         )
-        return keyword_fallback(task, reader)
+        return _failed_model_fallback(task, reader)
+
+
+def _failed_model_fallback(
+    task: dict[str, Any], reader: object, *, batch_summary: dict[str, int] | None = None
+) -> dict[str, Any]:
+    review = keyword_fallback(task, reader)
+    review["modelReviewStatus"] = "failed"
+    if batch_summary is not None:
+        review["modelBatchSummary"] = dict(batch_summary)
+    return review
 
 
 def keyword_fallback(task: dict[str, Any], reader: object) -> dict[str, Any]:
@@ -226,44 +254,110 @@ def compose_model_review(
         raise ModelOutputError("no_batches")
     accepted: list[dict[str, Any]] = []
     seen: set[tuple[str, int, str]] = set()
+    succeeded_batches = 0
+    failed_batches = 0
+    verified_excerpts = 0
+    rejected_excerpts = 0
     for index, batch in enumerate(batches, start=1):
-        raw = chat.complete(system=REVIEW_SYSTEM_PROMPT, user=_batch_prompt(batch, index, len(batches)))  # type: ignore[attr-defined]
-        if not isinstance(raw, str):
-            raise ModelOutputError
-        logger.info(
-            "合同模型批次 index=%s total=%s pieces=%s",
-            index,
-            len(batches),
-            ",".join(f"{piece.chunk_index}:{piece.chunk_id}:{len(piece.content)}" for piece in batch),
-        )
-        parsed = _parse_risks(raw)
-        logger.info("合同模型批次 risks=%s", len(parsed))
+        retries = 0
+        parsed: list[ModelRiskIn] | None = None
+        failure_category = ""
+        failure_fields = ""
+        while True:
+            try:
+                raw = chat.complete(  # type: ignore[attr-defined]
+                    system=REVIEW_SYSTEM_PROMPT,
+                    user=_batch_prompt(batch, index, len(batches)),
+                )
+                if not isinstance(raw, str):
+                    raise ModelOutputError
+                parsed = _parse_risks(raw)
+                break
+            except ModelOutputError as exc:
+                reason = exc.reason
+                if reason.startswith("schema:") and retries == 0:
+                    retries = 1
+                    logger.warning(
+                        "合同模型批次 index=%s total=%s retries=%s status=retry error=schema fields=%s risks=unavailable excerpt_verified=0 excerpt_rejected=0",
+                        index,
+                        len(batches),
+                        retries,
+                        reason.split(":", 1)[1],
+                    )
+                    continue
+                failure_category = "schema" if reason.startswith("schema:") else reason
+                failure_fields = reason.split(":", 1)[1] if reason.startswith("schema:") else ""
+                break
+            except Exception as exc:
+                failure_category = exc.__class__.__name__
+                break
+
+        if parsed is None:
+            failed_batches += 1
+            logger.warning(
+                "合同模型批次 index=%s total=%s retries=%s status=failed error=%s fields=%s risks=unavailable excerpt_verified=0 excerpt_rejected=0",
+                index,
+                len(batches),
+                retries,
+                failure_category,
+                failure_fields,
+            )
+            continue
+
+        succeeded_batches += 1
+        verified_in_batch = 0
+        rejected_in_batch = 0
         for risk in parsed:
             item = _ground_risk(risk, batch, contract_id, file_id, version_id)
             if item is None:
-                logger.info(
-                    "合同模型风险未采纳 reason=%s index=%s status=%s excerpt_len=%s payment_phrase=%s",
-                    _reject_reason(risk, batch),
-                    risk.chunk_index,
-                    risk.evidence_status[:40],
-                    len(risk.original_text),
-                    "Payment term" in risk.original_text,
-                )
-            if item is None:
+                rejected_in_batch += 1
                 continue
+            verified_in_batch += 1
             key = (item["chunk_id"], item["chunk_index"], item["original_text"])
             if key in seen:
                 continue
             seen.add(key)
             accepted.append(item)
-            if len(accepted) >= 20:
-                break
-        if len(accepted) >= 20:
-            break
+        verified_excerpts += verified_in_batch
+        rejected_excerpts += rejected_in_batch
+        logger.info(
+            "合同模型批次 index=%s total=%s retries=%s status=success risks=%s excerpt_verified=%s excerpt_rejected=%s",
+            index,
+            len(batches),
+            retries,
+            len(parsed),
+            verified_in_batch,
+            rejected_in_batch,
+        )
+
+    batch_summary = {
+        "total": len(batches),
+        "succeeded": succeeded_batches,
+        "failed": failed_batches,
+    }
     if not accepted:
-        raise ModelOutputError("no_verified")
-    logger.info("合同模型审查 batches=%s accepted=%s", len(batches), len(accepted))
-    return _envelope(task, chunks, accepted, contract_id, file_id, version_id)
+        raise ModelOutputError("no_verified", batch_summary=batch_summary)
+    status = "partial" if failed_batches else "complete"
+    logger.info(
+        "合同模型审查最终 status=%s batches=%s succeeded=%s failed=%s risks=%s excerpt_verified=%s excerpt_rejected=%s",
+        status,
+        len(batches),
+        succeeded_batches,
+        failed_batches,
+        len(accepted),
+        verified_excerpts,
+        rejected_excerpts,
+    )
+    return _envelope(
+        task,
+        chunks,
+        accepted,
+        contract_id,
+        file_id,
+        version_id,
+        review_status=status,
+        batch_summary=batch_summary,
+    )
 
 
 def _flow_error_type() -> type[BaseException]:
@@ -296,9 +390,21 @@ def _parse_risks(raw: str) -> list[ModelRiskIn]:
     try:
         parsed = ModelReviewIn.model_validate(data)
     except ValidationError as exc:
-        fields = ",".join(str(item["loc"][-1]) if item.get("loc") else item["type"] for item in exc.errors()[:8])
+        fields = ",".join(
+            _safe_schema_field(item.get("loc", ()), item.get("type", "invalid")) for item in exc.errors()[:8]
+        )
         raise ModelOutputError(f"schema:{fields}") from None
     return parsed.risks
+
+
+def _safe_schema_field(location: object, error_type: object) -> str:
+    if isinstance(location, (tuple, list)) and location:
+        field = location[-1]
+        if isinstance(field, str) and field in _SCHEMA_LOG_FIELDS:
+            return field
+        if type(field) is int:
+            return "risk_item"
+    return str(error_type) if isinstance(error_type, str) and error_type.isidentifier() else "invalid"
 
 
 def _load_json_object(raw: str) -> dict[str, object]:
@@ -406,6 +512,9 @@ def _envelope(
     contract_id: str,
     file_id: str,
     version_id: str,
+    *,
+    review_status: str,
+    batch_summary: dict[str, int],
 ) -> dict[str, Any]:
     keyword = build_review(
         task,
@@ -422,9 +531,11 @@ def _envelope(
         "documentId": chunks[0].document_id,
         "checksum": chunks[0].checksum,
         "source": "ingested_document",
-        "method": "model_structured",
+        "method": "model_structured_partial" if review_status == "partial" else "model_structured",
+        "modelReviewStatus": review_status,
+        "modelBatchSummary": dict(batch_summary),
         "chunkCount": len(chunks),
-        "excerpts": [{"chunkIndex": risk["chunk_index"], "text": risk["original_text"][:500]} for risk in risks[:20]],
+        "excerpts": [{"chunkIndex": risk["chunk_index"], "text": risk["original_text"][:500]} for risk in risks],
         "findings": findings,
         "risks": risks,
     }

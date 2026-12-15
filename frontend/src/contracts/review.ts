@@ -1,4 +1,4 @@
-import type { StoredReview } from '../approval/catalog';
+import type { ModelBatchSummary, ModelReviewStatus, ReviewMethod, StoredReview } from '../approval/catalog';
 
 export const REVIEW_RESULT_NOTE =
   '审查结论来自该文件已入库文本的关键词提取，不是模型生成的法律意见。摘录必须和下面的合同、文件、版本一致。';
@@ -8,7 +8,23 @@ export const MODEL_REVIEW_NOTE =
 
 export const KEYWORD_FALLBACK_NOTE = '关键词降级审查。本次没有采用模型结构化风险，结论来自关键词提取。';
 
-export function reviewResultNote(method: 'model_structured' | 'keyword_fallback' | undefined): string {
+export function reviewResultNote(
+  method: ReviewMethod | undefined,
+  modelReviewStatus?: ModelReviewStatus,
+  batchSummary?: ModelBatchSummary,
+): string {
+  if (method === 'model_structured_partial' || modelReviewStatus === 'partial') {
+    if (batchSummary) {
+      return `模型审查部分完成（${batchSummary.failed}/${batchSummary.total} 批失败）。以下仅展示通过对应文本分块原文校验的模型风险；本次审查不完整，请人工补充核对。`;
+    }
+    return '模型审查部分完成。以下仅展示通过对应文本分块原文校验的模型风险；本次审查不完整，请人工补充核对。';
+  }
+  if (modelReviewStatus === 'failed' && method === 'keyword_fallback') {
+    if (batchSummary && batchSummary.failed > 0) {
+      return `模型审查失败（${batchSummary.failed}/${batchSummary.total} 批失败），没有可采用的已核实模型风险。以下为关键词降级结果。`;
+    }
+    return '模型审查没有可采用的已核实结构化风险。以下为关键词降级结果。';
+  }
   if (method === 'model_structured') {
     return MODEL_REVIEW_NOTE;
   }
@@ -105,11 +121,14 @@ export function contractReviewStatusLabel(state: 'pending' | 'none' | 'unknown')
 
 export function reviewOutcomeLabel(
   events: readonly string[],
-  method: 'model_structured' | 'keyword_fallback' | undefined,
+  method: ReviewMethod | undefined,
 ): string {
   const failed = events.includes('run_failed');
   if (failed && method === 'keyword_fallback') {
     return '审查失败，已使用关键词降级';
+  }
+  if (failed && method === 'model_structured_partial') {
+    return '审查未完整，已保留部分模型风险';
   }
   if (failed) {
     return '审查失败';
@@ -119,6 +138,9 @@ export function reviewOutcomeLabel(
   }
   if (method === 'model_structured') {
     return '模型审核结果';
+  }
+  if (method === 'model_structured_partial') {
+    return '模型审查部分完成';
   }
   return '尚未完成';
 }

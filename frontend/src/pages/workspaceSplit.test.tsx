@@ -66,6 +66,43 @@ describe('contract and review pages', () => {
     expect(modelHtml).toContain('付款期限为三十日。');
     expect(modelHtml).not.toContain('关键词降级审查');
 
+    const partial = storedReview(
+      JSON.stringify({
+        source: 'ingested_document',
+        method: 'model_structured_partial',
+        modelReviewStatus: 'partial',
+        modelBatchSummary: { total: 3, succeeded: 2, failed: 1 },
+        contractId: 'contract-1',
+        fileId: 'file-1',
+        versionId: 'version-1',
+        findings: [{ code: 'model_risk', message: '模型发现付款风险。' }],
+        excerpts: [{ chunkIndex: 2, text: '付款期限为三十日。' }],
+        risks: [
+          {
+            risk_level: 'high',
+            risk_category: 'payment',
+            clause_name: '付款条款',
+            risk_description: '付款期限过短',
+            original_text: '付款期限为三十日。',
+            chunk_index: 2,
+            recommendation: '核对付款期限',
+            confidence: 0.8,
+            evidence_status: 'verified_contract_text',
+          },
+        ],
+      }),
+    );
+    const partialHtml = renderToStaticMarkup(
+      <ReviewFacts
+        review={partial}
+        expected={{ contractId: 'contract-1', fileId: 'file-1', versionId: 'version-1' }}
+        approvalStatus="pending"
+      />,
+    );
+    expect(partialHtml).toContain('模型审查部分完成（1/3 批失败）');
+    expect(partialHtml).toContain('本次审查不完整');
+    expect(partialHtml).toContain('付款期限过短');
+
     const fallback = storedReview(
       JSON.stringify({
         source: 'ingested_document',

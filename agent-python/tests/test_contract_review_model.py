@@ -32,6 +32,25 @@ class Chat:
         return self._responder(user)
 
 
+class BatchScriptChat:
+    def __init__(self, script: dict[int, list[object]]) -> None:
+        self.script = script
+        self.calls: list[tuple[int, int]] = []
+        self.attempts: dict[int, int] = {}
+
+    def complete(self, *, system: str, user: str) -> str:
+        batch = int(user.split("批次 ", 1)[1].split("/", 1)[0])
+        attempt = self.attempts.get(batch, 0)
+        self.attempts[batch] = attempt + 1
+        self.calls.append((batch, attempt + 1))
+        responses = self.script[batch]
+        response = responses[min(attempt, len(responses) - 1)]
+        if isinstance(response, Exception):
+            raise response
+        assert isinstance(response, str)
+        return response
+
+
 class Chunks:
     def __init__(self, chunks: list[ContractChunk]) -> None:
         self.chunks = chunks
@@ -124,6 +143,8 @@ def test_valid_model_risk_is_stored_with_snapshot_identifiers():
     assert "forged-file" not in json.dumps(review)
     assert review["findings"][0]["code"] == "ingested_text"
     assert review["findings"][1]["code"] == "model_risk"
+    assert review["modelReviewStatus"] == "complete"
+    assert review["modelBatchSummary"] == {"total": 1, "succeeded": 1, "failed": 0}
     saved = build_contract_review_graph(saver).get_state(
         {"configurable": {"thread_id": checkpoint_thread_id(task["tenant_id"], task["thread_id"])}}
     )
@@ -250,6 +271,112 @@ def test_batches_cover_every_chunk_and_cannot_quote_another_batch():
                 assert other.content not in prompt
     foreign = _chunk("other file sentence.", 9, str(uuid4()))
     assert foreign.content not in json.dumps(review)
+    assert review["modelBatchSummary"] == {"total": 3, "succeeded": 3, "failed": 0}
+
+
+def test_schema_failure_gets_one_extra_attempt_and_can_finish_completely():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chunk = _chunk("Payment clause text.")
+    invalid = _risk(chunk, risk_level="critical")
+    valid = _risk(chunk)
+    chat = BatchScriptChat(
+        {1: [json.dumps({"risks": [invalid]}), json.dumps({"risks": [valid]})]}
+    )
+    service, _, _ = _service(task, Chunks([chunk]), chat)
+
+    review = _review(service, task)
+
+    assert chat.calls == [(1, 1), (1, 2)]
+    assert review["method"] == "model_structured"
+    assert review["modelReviewStatus"] == "complete"
+    assert review["modelBatchSummary"] == {"total": 1, "succeeded": 1, "failed": 0}
+    assert len(review["risks"]) == 1
+
+
+def test_failed_middle_batch_continues_and_keeps_all_other_verified_risks(caplog):
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    first = _chunk("Payment clause text.", 0)
+    middle = _chunk("Second payment text.", 1)
+    last = _chunk("Final payment text.", 2)
+    invalid = _risk(middle, risk_level="private-schema-value")
+    chat = BatchScriptChat(
+        {
+            1: [json.dumps({"risks": [_risk(first)]})],
+            2: [json.dumps({"risks": [invalid]}), json.dumps({"risks": [invalid]})],
+            3: [json.dumps({"risks": [_risk(last)]})],
+        }
+    )
+    service, _, _ = _service(task, Chunks([first, middle, last]), chat, batch=20)
+
+    review = _review(service, task)
+
+    assert chat.calls == [(1, 1), (2, 1), (2, 2), (3, 1)]
+    assert review["method"] == "model_structured_partial"
+    assert review["modelReviewStatus"] == "partial"
+    assert review["modelBatchSummary"] == {"total": 3, "succeeded": 2, "failed": 1}
+    assert {risk["chunk_id"] for risk in review["risks"]} == {first.chunk_id, last.chunk_id}
+    assert middle.chunk_id not in json.dumps(review)
+    assert "retries=1 status=failed error=schema fields=risk_level" in caplog.text
+    assert first.chunk_id not in caplog.text
+    assert first.content not in caplog.text
+    assert "private-schema-value" not in caplog.text
+
+
+def test_all_batches_failing_schema_validation_keeps_keyword_fallback_distinct():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    first = _chunk("Payment clause text.", 0)
+    second = _chunk("Second payment text.", 1)
+    invalid_first = _risk(first, risk_level="critical")
+    invalid_second = _risk(second, risk_level="critical")
+    chat = BatchScriptChat(
+        {
+            1: [json.dumps({"risks": [invalid_first]})] * 2,
+            2: [json.dumps({"risks": [invalid_second]})] * 2,
+        }
+    )
+    reader = Chunks([first, second])
+    service, _, _ = _service(task, reader, chat, batch=20)
+
+    review = _review(service, task)
+
+    assert review["method"] == "keyword_fallback"
+    assert review["modelReviewStatus"] == "failed"
+    assert review["modelBatchSummary"] == {"total": 2, "succeeded": 0, "failed": 2}
+    assert "risks" not in review
+    assert all(finding["code"] != "model_risk" for finding in review["findings"])
+    assert chat.calls == [(1, 1), (1, 2), (2, 1), (2, 2)]
+    assert reader.reads == 1
+
+
+def test_excerpt_from_another_chunk_is_rejected_even_inside_the_same_batch():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    first = _chunk("Payment clause text.", 0)
+    second = _chunk("Second payment text.", 1)
+    wrong_chunk = _risk(second, original_text=first.content)
+    chat = Chat(lambda _user: json.dumps({"risks": [wrong_chunk]}))
+    reader = Chunks([first, second])
+    service, _, _ = _service(task, reader, chat, batch=100)
+
+    review = _review(service, task)
+
+    assert review["method"] == "keyword_fallback"
+    assert review["modelBatchSummary"] == {"total": 1, "succeeded": 1, "failed": 0}
+    assert review["modelReviewStatus"] == "failed"
+    assert "risks" not in review
+    assert reader.reads == 1
+
+
+def test_duplicate_verified_quote_across_batches_is_stored_once():
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+    chunk = _chunk("Payment clause text.Payment clause text.")
+    chat = Chat(lambda _user: json.dumps({"risks": [_risk(chunk, original_text="Payment clause text.")]}))
+    service, _, _ = _service(task, Chunks([chunk]), chat, batch=20)
+
+    review = _review(service, task)
+
+    assert review["method"] == "model_structured"
+    assert chat.calls == 2
+    assert len(review["risks"]) == 1
 
 
 def test_long_chunk_slices_keep_the_same_id_and_cover_the_text():

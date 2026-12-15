@@ -140,12 +140,15 @@ public class ApprovalService {
 
     public void recordReviewEvent(AuthenticatedUser user, UUID approvalId, String events) {
         String review = reviewEvent(events);
-        if (review == null) {
-            return;
-        }
         inTenant(user, () -> {
             ApprovalTask task = store.find(approvalId)
                     .orElseThrow(() -> new ApprovalException(HttpStatus.NOT_FOUND, "审批任务不存在"));
+            if (review == null) {
+                if (task.fileId() != null && task.reviewResult() == null) {
+                    throw new ApprovalException(HttpStatus.BAD_GATEWAY, "没有收到合同审查结果");
+                }
+                return null;
+            }
             if (!reviewMatches(task, review)) {
                 throw new ApprovalException(HttpStatus.CONFLICT, "审查结果与合同文件不一致");
             }
@@ -330,20 +333,35 @@ public class ApprovalService {
     }
 
     private static String reviewEvent(String events) {
-        if (events == null || !events.contains("event: review_ready")) {
+        if (events == null || events.isBlank()) {
             return null;
         }
-        int event = events.indexOf("event: review_ready");
-        int data = events.indexOf("data:", event);
-        if (data < 0) {
-            return null;
+        String eventName = null;
+        StringBuilder data = new StringBuilder();
+        for (String raw : events.split("\\R", -1)) {
+            if (raw.isEmpty()) {
+                if ("review_ready".equals(eventName)) {
+                    return data.isEmpty() ? null : data.toString();
+                }
+                eventName = null;
+                data.setLength(0);
+                continue;
+            }
+            if (raw.startsWith(":")) {
+                continue;
+            }
+            if (raw.startsWith("event:")) {
+                eventName = raw.substring("event:".length()).trim();
+                data.setLength(0);
+            } else if ("review_ready".equals(eventName) && raw.startsWith("data:")) {
+                if (!data.isEmpty()) {
+                    data.append('\n');
+                }
+                String value = raw.substring("data:".length());
+                data.append(value.startsWith(" ") ? value.substring(1) : value);
+            }
         }
-        int end = events.indexOf("\n\n", data);
-        if (end < 0) {
-            end = events.length();
-        }
-        String json = events.substring(data + "data:".length(), end).trim();
-        return json.isEmpty() ? null : json;
+        return "review_ready".equals(eventName) && !data.isEmpty() ? data.toString() : null;
     }
 
     private <T> T inTenant(AuthenticatedUser user, java.util.function.Supplier<T> work) {

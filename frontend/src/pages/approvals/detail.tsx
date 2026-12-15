@@ -4,7 +4,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { approveApproval, fetchApproval, rejectApproval } from '../../api/approvals';
 import { fetchContract, type ContractView } from '../../api/contracts';
 import type { SseFrame } from '../../api/sse';
-import { streamApprovalResume } from '../../api/reviews';
+import { streamApprovalResume, streamApprovalRun } from '../../api/reviews';
 import {
   approvalErrorText,
   approvalStatusLabel,
@@ -95,6 +95,35 @@ export default function ApprovalDetailPage() {
     } catch (error: unknown) {
       setFeedbackType('error');
       setFeedback(approvalErrorText(error));
+    }
+  };
+
+  const retryReviewResult = async () => {
+    if (!task || task.status !== 'pending' || storedReview(task.reviewResult) || !lock.tryAcquire()) {
+      return;
+    }
+    setSubmitting(true);
+    setFeedback(undefined);
+    setEvents([]);
+    const controller = new AbortController();
+    try {
+      await streamApprovalRun(task.approvalId, (frame: SseFrame) => {
+        setEvents((current) => [...current, { event: frame.event, label: reviewEventLabel(frame.event) }]);
+      }, controller.signal);
+      setTask(await fetchApproval(task.approvalId));
+      setFeedbackType('success');
+      setFeedback('审查结果已重新获取。');
+    } catch (error: unknown) {
+      setFeedbackType('error');
+      setFeedback(approvalErrorText(error));
+      try {
+        setTask(await fetchApproval(task.approvalId));
+      } catch (reloadError: unknown) {
+        setFeedback(approvalErrorText(reloadError));
+      }
+    } finally {
+      lock.release();
+      setSubmitting(false);
     }
   };
 
@@ -201,6 +230,11 @@ export default function ApprovalDetailPage() {
               expected={{ contractId: task.contractId, fileId: task.fileId ?? undefined, versionId: task.versionId ?? undefined }}
               approvalStatus={task.status}
             />
+            {task.status === 'pending' && task.fileId && !storedReview(task.reviewResult) ? (
+              <Button data-testid="retry-review-result" disabled={submitting} onClick={() => void retryReviewResult()}>
+                重新获取审查结果
+              </Button>
+            ) : null}
             <div data-testid="resume-events">
               <Typography.Paragraph type="secondary">{SSE_PROGRESS_NOTE}</Typography.Paragraph>
               {events.length === 0 ? <Typography.Text type="secondary">还没有恢复事件。</Typography.Text> : null}

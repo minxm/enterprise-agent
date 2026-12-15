@@ -71,6 +71,12 @@ describe('contract review entry', () => {
     expect(reviewResultNote(undefined)).toContain('关键词提取');
     expect(reviewResultNote('keyword_fallback')).toBe('关键词降级审查。本次没有采用模型结构化风险，结论来自关键词提取。');
     expect(reviewResultNote('model_structured')).toContain('不是已核实的合同事实');
+    expect(
+      reviewResultNote('model_structured_partial', 'partial', { total: 11, succeeded: 9, failed: 2 }),
+    ).toContain('模型审查部分完成（2/11 批失败）');
+    expect(reviewResultNote('keyword_fallback', 'failed', { total: 11, succeeded: 9, failed: 2 })).toContain(
+      '模型审查失败（2/11 批失败）',
+    );
   });
 });
 
@@ -101,6 +107,7 @@ describe('review workspace routing', () => {
     expect(contractReviewStatusLabel('none')).toBe('—');
     expect(contractReviewStatusLabel('unknown')).toBe('未查询');
     expect(reviewOutcomeLabel([], 'model_structured')).toBe('模型审核结果');
+    expect(reviewOutcomeLabel([], 'model_structured_partial')).toBe('模型审查部分完成');
     expect(reviewOutcomeLabel([], 'keyword_fallback')).toBe('关键词降级');
     expect(reviewOutcomeLabel(['run_failed'], undefined)).toBe('审查失败');
     expect(reviewOutcomeLabel(['run_failed', 'review_ready'], 'keyword_fallback')).toBe('审查失败，已使用关键词降级');

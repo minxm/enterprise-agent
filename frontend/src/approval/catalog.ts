@@ -61,12 +61,23 @@ export interface ModelRisk {
   evidenceStatus: 'verified_contract_text';
 }
 
+export type ReviewMethod = 'model_structured' | 'model_structured_partial' | 'keyword_fallback';
+export type ModelReviewStatus = 'complete' | 'partial' | 'failed';
+
+export interface ModelBatchSummary {
+  total: number;
+  succeeded: number;
+  failed: number;
+}
+
 export interface StoredReview {
   contractId: string;
   fileId: string;
   versionId: string;
   source: 'ingested_document';
-  method?: 'model_structured' | 'keyword_fallback';
+  method?: ReviewMethod;
+  modelReviewStatus?: ModelReviewStatus;
+  modelBatchSummary?: ModelBatchSummary;
   findings: ReviewFinding[];
   excerpts: ReviewExcerpt[];
   risks: ModelRisk[];
@@ -118,6 +129,8 @@ export function storedReview(reviewResult: string | null | undefined): StoredRev
     const parsed = JSON.parse(reviewResult) as {
       source?: unknown;
       method?: unknown;
+      modelReviewStatus?: unknown;
+      modelBatchSummary?: unknown;
       contractId?: unknown;
       fileId?: unknown;
       versionId?: unknown;
@@ -139,20 +152,58 @@ export function storedReview(reviewResult: string | null | undefined): StoredRev
           typeof item?.text === 'string' ? [{ chunkIndex: typeof item.chunkIndex === 'number' ? item.chunkIndex : undefined, text: item.text }] : [],
         )
       : [];
-    const method = parsed.method === 'model_structured' || parsed.method === 'keyword_fallback' ? parsed.method : undefined;
+    const method =
+      parsed.method === 'model_structured' ||
+      parsed.method === 'model_structured_partial' ||
+      parsed.method === 'keyword_fallback'
+        ? parsed.method
+        : undefined;
+    const modelReviewStatus =
+      parsed.modelReviewStatus === 'complete' || parsed.modelReviewStatus === 'partial' || parsed.modelReviewStatus === 'failed'
+        ? parsed.modelReviewStatus
+        : undefined;
+    const batchSummary = readModelBatchSummary(parsed.modelBatchSummary);
     return {
       contractId: parsed.contractId,
       fileId: parsed.fileId,
       versionId: parsed.versionId,
       source: 'ingested_document',
       method,
+      modelReviewStatus,
+      modelBatchSummary: batchSummary,
       findings,
       excerpts,
-      risks: method === 'model_structured' ? verifiedRisks(parsed.risks, parsed.contractId, parsed.fileId, parsed.versionId) : [],
+      risks:
+        method === 'model_structured' || method === 'model_structured_partial'
+          ? verifiedRisks(parsed.risks, parsed.contractId, parsed.fileId, parsed.versionId)
+          : [],
     };
   } catch {
     return null;
   }
+}
+
+function readModelBatchSummary(value: unknown): ModelBatchSummary | undefined {
+  if (!value || typeof value !== 'object') {
+    return undefined;
+  }
+  const summary = value as Record<string, unknown>;
+  const { total, succeeded, failed } = summary;
+  if (
+    typeof total !== 'number' ||
+    typeof succeeded !== 'number' ||
+    typeof failed !== 'number' ||
+    !Number.isInteger(total) ||
+    !Number.isInteger(succeeded) ||
+    !Number.isInteger(failed) ||
+    total < 0 ||
+    succeeded < 0 ||
+    failed < 0 ||
+    succeeded + failed !== total
+  ) {
+    return undefined;
+  }
+  return { total, succeeded, failed };
 }
 
 export function reviewFindings(reviewResult: string | null | undefined): ReviewFinding[] {

@@ -107,6 +107,44 @@ describe('approval page rules', () => {
     expect(fallback?.method).toBe('keyword_fallback');
     expect(fallback?.risks).toEqual([]);
     expect(fallback?.findings).toEqual(base.findings);
+    const partial = storedReview(
+      JSON.stringify({
+        ...base,
+        method: 'model_structured_partial',
+        modelReviewStatus: 'partial',
+        modelBatchSummary: { total: 3, succeeded: 2, failed: 1 },
+        risks: [
+          {
+            risk_level: 'medium',
+            risk_category: 'payment',
+            clause_name: '付款',
+            risk_description: '需要人工核对。',
+            original_text: 'Payment term is clause three.',
+            chunk_index: 0,
+            recommendation: '核对付款期限。',
+            confidence: 0.8,
+            evidence_status: 'verified_contract_text',
+            contractId: 'c1',
+            fileId: 'f1',
+            versionId: 'v1',
+          },
+          {
+            risk_level: 'high',
+            risk_category: 'unverified',
+            risk_description: '不可展示。',
+            original_text: 'rewritten quote',
+            chunk_index: 0,
+            confidence: 0.9,
+            evidence_status: 'unsupported',
+          },
+        ],
+      }),
+    );
+    expect(partial?.method).toBe('model_structured_partial');
+    expect(partial?.modelReviewStatus).toBe('partial');
+    expect(partial?.modelBatchSummary).toEqual({ total: 3, succeeded: 2, failed: 1 });
+    expect(partial?.risks).toHaveLength(1);
+    expect(partial?.risks[0].originalText).toBe('Payment term is clause three.');
     const legacy = storedReview(JSON.stringify(base));
     expect(legacy?.method).toBeUndefined();
     expect(legacy?.risks).toEqual([]);
