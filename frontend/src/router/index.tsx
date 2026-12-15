@@ -12,9 +12,11 @@ import KnowledgeQaPage from '../pages/knowledge';
 import LoginPage from '../pages/login';
 import MemoryPage from '../pages/memory';
 import ReviewsPage from '../pages/reviews';
+import RegisterPage from '../pages/register';
 
 export const router = createBrowserRouter([
   { path: '/login', element: <LoginPage /> },
+  { path: '/register', element: <RegisterPage /> },
   {
     path: '/',
     element: <RequireAuth />,

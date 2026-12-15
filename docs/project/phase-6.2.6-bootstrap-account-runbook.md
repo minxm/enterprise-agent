@@ -6,7 +6,7 @@
 
 ## 1. 启动入口
 
-仓库里有两个 `main`。`pom.xml` 没有指定 `start-class`。正在运行的 Java 容器也不是这条工具。
+仓库里有两个 `main`。`pom.xml` 将正式 JAR 的默认入口固定为 `EnterpriseApplication`；初始化工具必须显式指定自己的 main class。正在运行的 Java 容器也不是这条工具。
 
 | 事实 | 标记 |
 | --- | --- |
