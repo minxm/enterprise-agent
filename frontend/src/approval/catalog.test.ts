@@ -5,6 +5,7 @@ import {
   approvalErrorText,
   approvalPageGate,
   approvalStatusLabel,
+  approvalCenterDecisionLabel,
   canDecide,
   createSubmitLock,
   hasForbiddenDecisionField,
@@ -12,6 +13,11 @@ import {
   rejectBody,
   rejectReasonError,
   reviewFindings,
+  reviewLifecycle,
+  reviewLifecycleLabel,
+  reportAvailabilityLabel,
+  storedExecutionEvents,
+  storedExecutionState,
   storedReview,
   submitDecision,
   type ApprovalView,
@@ -152,9 +158,42 @@ describe('approval page rules', () => {
   });
 
   it('labels the statuses returned by Java', () => {
-    expect(approvalStatusLabel('pending')).toBe('待审批');
+    expect(approvalStatusLabel('pending')).toBe('待处理');
     expect(approvalStatusLabel('approved')).toBe('已批准');
     expect(approvalStatusLabel('rejected')).toBe('已驳回');
+    expect(approvalCenterDecisionLabel({ status: 'pending', reportAvailable: true })).toBe('等待人工审批');
+    expect(approvalCenterDecisionLabel({ status: 'pending', reportAvailable: false })).toBe('审批待处理');
+  });
+
+  it('separates report availability from the smart-review execution state', () => {
+    expect(reviewLifecycle({ reportAvailable: false, executionState: 'running' })).toBe('running');
+    expect(reviewLifecycle({ reportAvailable: false, executionState: 'failed' })).toBe('failed');
+    expect(reviewLifecycle({ reportAvailable: false })).toBe('untraceable');
+    expect(reviewLifecycle({ reportAvailable: true, reviewMethod: 'model_structured' })).toBe('complete');
+    expect(reviewLifecycle({ reportAvailable: true, reviewMethod: 'model_structured_partial' })).toBe('partial');
+    expect(reviewLifecycleLabel({ reportAvailable: true, reviewMethod: 'keyword_fallback' })).toBe('审查失败（关键词降级）');
+    expect(reportAvailabilityLabel({ reportAvailable: false })).toContain('不可追溯');
+    expect(reportAvailabilityLabel({ reportAvailable: true })).toBe('可查看');
+  });
+
+  it('restores only allowlisted durable execution events from the persisted review JSON', () => {
+    const value = JSON.stringify({
+      source: 'ingested_document',
+      _execution: {
+        state: 'waiting_for_approval',
+        events: [
+          { event: 'run_started', recordedAt: '2026-12-15T10:00:00Z' },
+          { event: 'review_ready', recordedAt: '2026-12-15T10:00:02Z' },
+          { event: 'untrusted_event', recordedAt: '2026-12-15T10:00:03Z' },
+        ],
+      },
+    });
+    expect(storedExecutionState(value)).toBe('waiting_for_approval');
+    expect(storedExecutionEvents(value)).toEqual([
+      { event: 'run_started', recordedAt: '2026-12-15T10:00:00Z' },
+      { event: 'review_ready', recordedAt: '2026-12-15T10:00:02Z' },
+    ]);
+    expect(storedExecutionEvents('{bad')).toEqual([]);
   });
 
   it('blocks a blank reject reason before any request', () => {

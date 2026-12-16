@@ -70,6 +70,7 @@ describe('contract review entry', () => {
   it('keeps keyword, fallback, and model notes distinct', () => {
     expect(reviewResultNote(undefined)).toContain('关键词提取');
     expect(reviewResultNote('keyword_fallback')).toBe('关键词降级审查。本次没有采用模型结构化风险，结论来自关键词提取。');
+    expect(reviewResultNote('model_structured')).toContain('模型审查已完成');
     expect(reviewResultNote('model_structured')).toContain('不是已核实的合同事实');
     expect(
       reviewResultNote('model_structured_partial', 'partial', { total: 11, succeeded: 9, failed: 2 }),

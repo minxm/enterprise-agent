@@ -16,7 +16,7 @@ const FORBIDDEN_DECISION_FIELDS = [
 ] as const;
 
 const STATUS_LABELS: Record<string, string> = {
-  pending: '待审批',
+  pending: '待处理',
   approved: '已批准',
   rejected: '已驳回',
   cancelled: '已取消',
@@ -38,6 +38,39 @@ export interface ApprovalView {
   versionId?: string | null;
   reviewResult?: string | null;
 }
+
+export interface ApprovalCenterView {
+  approvalId: string;
+  contractId: string;
+  contractNo: string;
+  contractTitle: string;
+  status: string;
+  createdAt?: string | null;
+  decidedAt?: string | null;
+  reportAvailable: boolean;
+  reviewMethod?: ReviewMethod | null;
+  modelReviewStatus?: ModelReviewStatus | null;
+  riskCount?: number | null;
+  reviewConclusion?: string | null;
+  executionState?: string | null;
+  latestExecutionEvent?: string | null;
+  executionUpdatedAt?: string | null;
+}
+
+export interface ApprovalAuditView {
+  auditId: string;
+  actorUserId: string;
+  action: string;
+  detail: string;
+  createdAt?: string | null;
+}
+
+export interface ApprovalExecutionEvent {
+  event: string;
+  recordedAt: string;
+}
+
+export type ReviewLifecycle = 'running' | 'complete' | 'partial' | 'failed' | 'untraceable';
 
 export interface ReviewFinding {
   code?: string;
@@ -89,6 +122,50 @@ export function approvalPageGate(token: string | undefined): 'login' | 'ready' {
 
 export function approvalStatusLabel(status: string): string {
   return STATUS_LABELS[status] ?? status;
+}
+
+export function approvalCenterDecisionLabel(item: Pick<ApprovalCenterView, 'status' | 'reportAvailable'>): string {
+  if (item.status === 'pending' && item.reportAvailable) return '等待人工审批';
+  if (item.status === 'pending') return '审批待处理';
+  return approvalStatusLabel(item.status);
+}
+
+export function reviewLifecycle(item: Pick<ApprovalCenterView,
+  'reportAvailable' | 'reviewMethod' | 'modelReviewStatus' | 'executionState'>): ReviewLifecycle {
+  if (item.reportAvailable) {
+    if (item.reviewMethod === 'model_structured_partial' || item.modelReviewStatus === 'partial') {
+      return 'partial';
+    }
+    if (item.reviewMethod === 'keyword_fallback' || item.modelReviewStatus === 'failed') {
+      return 'failed';
+    }
+    return 'complete';
+  }
+  if (item.executionState === 'running' || item.executionState === 'resuming') {
+    return 'running';
+  }
+  if (item.executionState === 'failed') {
+    return 'failed';
+  }
+  return 'untraceable';
+}
+
+export function reviewLifecycleLabel(item: Parameters<typeof reviewLifecycle>[0]): string {
+  const status = reviewLifecycle(item);
+  if (status === 'running') return '审查中';
+  if (status === 'complete') return '审查完成';
+  if (status === 'partial') return '部分完成';
+  if (status === 'failed') {
+    return item.reportAvailable && item.reviewMethod === 'keyword_fallback' ? '审查失败（关键词降级）' : '审查失败';
+  }
+  return '状态不可追溯';
+}
+
+export function reportAvailabilityLabel(item: Parameters<typeof reviewLifecycle>[0]): string {
+  if (item.reportAvailable) return '可查看';
+  if (item.executionState === 'running' || item.executionState === 'resuming') return '报告生成中';
+  if (item.executionState === 'failed') return '未生成（审查失败）';
+  return '未生成（状态不可追溯）';
 }
 
 export function canDecide(task: Pick<ApprovalView, 'status'>): boolean {
@@ -182,6 +259,44 @@ export function storedReview(reviewResult: string | null | undefined): StoredRev
     return null;
   }
 }
+
+export function storedExecutionEvents(reviewResult: string | null | undefined): ApprovalExecutionEvent[] {
+  if (!reviewResult) return [];
+  try {
+    const parsed = JSON.parse(reviewResult) as { _execution?: { events?: unknown } };
+    if (!Array.isArray(parsed._execution?.events)) return [];
+    return parsed._execution.events.flatMap((value) => {
+      if (!value || typeof value !== 'object') return [];
+      const event = value as Record<string, unknown>;
+      if (typeof event.event !== 'string' || typeof event.recordedAt !== 'string') return [];
+      if (!KNOWN_EXECUTION_EVENTS.has(event.event)) return [];
+      return [{ event: event.event, recordedAt: event.recordedAt }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function storedExecutionState(reviewResult: string | null | undefined): string | undefined {
+  if (!reviewResult) return undefined;
+  try {
+    const parsed = JSON.parse(reviewResult) as { _execution?: { state?: unknown } };
+    return typeof parsed._execution?.state === 'string' ? parsed._execution.state : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const KNOWN_EXECUTION_EVENTS = new Set([
+  'run_started',
+  'review_ready',
+  'approval_required',
+  'run_failed',
+  'run_resumed',
+  'approval_completed',
+  'run_completed',
+  'resume_failed',
+]);
 
 function readModelBatchSummary(value: unknown): ModelBatchSummary | undefined {
   if (!value || typeof value !== 'object') {

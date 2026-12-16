@@ -131,6 +131,58 @@ class ApprovalPersistenceTest {
                 .anyMatch(item -> "approval.reject".equals(item.action())));
     }
 
+    @Test
+    void reviewAndExecutionTimelinePersistTogetherAndStayTenantScoped() {
+        DataSource dataSource = dataSource();
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        UUID tenant = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        UUID submitter = UUID.randomUUID();
+        UUID decider = UUID.randomUUID();
+        UUID outsider = UUID.randomUUID();
+        UUID contract = UUID.randomUUID();
+        UUID otherContract = UUID.randomUUID();
+        seed(jdbc, tenant, submitter, "contract_manager", "contract:submit", contract, "HT-R-" + contract.toString().substring(0, 8));
+        grant(jdbc, tenant, submitter, "contract:read");
+        seedUser(jdbc, tenant, decider, "approver", "approval:decide");
+        seed(jdbc, other, outsider, "approver", "approval:decide", otherContract, "HT-S-" + other.toString().substring(0, 8));
+
+        ApprovalService service = new ApprovalService(jdbc, new DataSourceTransactionManager(dataSource));
+        AuthenticatedUser owner = new AuthenticatedUser(submitter, tenant, "owner");
+        UUID fileId = UUID.randomUUID();
+        UUID versionId = UUID.randomUUID();
+        ApprovalViews.ApprovalView created = service.createBound(owner, contract, fileId, versionId);
+        service.recordExecutionStarted(owner, created.approvalId());
+        String review = """
+                {"source":"ingested_document","contractId":"%s","fileId":"%s","versionId":"%s",
+                 "method":"model_structured_partial","modelReviewStatus":"partial",
+                 "modelBatchSummary":{"total":3,"succeeded":2,"failed":1},"findings":[],"risks":[],"excerpts":[]}
+                """.formatted(contract, fileId, versionId).replace("\n", "");
+        service.recordReviewEvent(owner, created.approvalId(), """
+                event: review_ready
+                data: %s
+
+                event: approval_required
+                data: {"status":"pending"}
+
+                """.formatted(review));
+
+        ApprovalViews.ApprovalView loaded = service.get(owner, created.approvalId());
+        assertTrue(loaded.reviewResult().contains("\"method\":\"model_structured_partial\""));
+        assertTrue(loaded.reviewResult().contains("\"event\":\"run_started\""));
+        assertTrue(loaded.reviewResult().contains("\"event\":\"review_ready\""));
+        assertTrue(loaded.reviewResult().contains("\"event\":\"approval_required\""));
+        ApprovalViews.ApprovalCenterView row = service.listCenter(new AuthenticatedUser(decider, tenant, "approver"))
+                .stream().filter(item -> item.approvalId().equals(created.approvalId())).findFirst().orElseThrow();
+        assertEquals(true, row.reportAvailable());
+        assertEquals("model_structured_partial", row.reviewMethod());
+        assertEquals("partial", row.modelReviewStatus());
+        assertEquals(0, row.riskCount());
+        assertEquals("approval_required", row.latestExecutionEvent());
+        assertTrue(service.listCenter(new AuthenticatedUser(outsider, other, "approver")).stream()
+                .noneMatch(item -> item.approvalId().equals(created.approvalId())));
+    }
+
     private static void assertAuditCannotBeUpdated(DataSource dataSource) throws SQLException {
         try (var connection = dataSource.getConnection();
              var statement = connection.createStatement()) {

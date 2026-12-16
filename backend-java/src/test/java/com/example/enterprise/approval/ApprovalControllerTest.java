@@ -8,6 +8,7 @@ import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 
@@ -65,6 +66,26 @@ class ApprovalControllerTest {
         ObjectNode body = json.createObjectNode().put("version", 0);
         assertEquals(view, controller.approve(approvalId, body).data());
         verify(notifier).resume(tenantId, userId, approvalId);
+        verify(approvals).recordWorkflowEvents(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(approvalId),
+                org.mockito.ArgumentMatchers.eq("event: run_completed\ndata: {\"applied\":1}\n\n"));
+    }
+
+    @Test
+    void runPersistsStartAndFailureWithoutChangingTheApprovalStatus() {
+        authenticate();
+        ApprovalViews.ApprovalView view = new ApprovalViews.ApprovalView(
+                approvalId, UUID.randomUUID(), null, "pending", null, null,
+                userId, null, 0, java.time.Instant.now(), null, null, null, null);
+        when(approvals.requireRunnable(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(approvalId)))
+                .thenReturn(view);
+        when(notifier.start(tenantId, userId, approvalId)).thenThrow(new AgentResumeException("Agent 服务超时"));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        controller.run(approvalId, response);
+
+        verify(approvals).recordExecutionStarted(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(approvalId));
+        verify(approvals).recordExecutionFailed(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(approvalId));
+        assertEquals(502, response.getStatus());
     }
 
     @Test

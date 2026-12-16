@@ -28,6 +28,24 @@ public final class ApprovalViews {
             String reviewResult) {
     }
 
+    public record ApprovalCenterView(
+            UUID approvalId,
+            UUID contractId,
+            String contractNo,
+            String contractTitle,
+            String status,
+            Instant createdAt,
+            Instant decidedAt,
+            boolean reportAvailable,
+            String reviewMethod,
+            String modelReviewStatus,
+            Integer riskCount,
+            String reviewConclusion,
+            String executionState,
+            String latestExecutionEvent,
+            Instant executionUpdatedAt) {
+    }
+
     public record InternalApproval(
             UUID approvalId,
             UUID tenantId,

@@ -70,11 +70,38 @@ class ApprovalServiceTest {
         String review = "{\"source\":\"ingested_document\",\"contractId\":\"" + contract
                 + "\",\"fileId\":\"" + fileId + "\",\"versionId\":\"" + versionId + "\"}";
         String events = "event: review_ready\ndata: " + review + "\n\n";
+        service.recordExecutionStarted(user(submitter, tenant), created.approvalId());
         service.recordReviewEvent(user(submitter, tenant), created.approvalId(), events);
         service.recordReviewEvent(user(submitter, tenant), created.approvalId(), events);
         assertEquals(review, service.get(user(submitter, tenant), created.approvalId()).reviewResult());
+        assertEquals(List.of("run_started", "review_ready", "review_ready"), store.executionEvents.get(created.approvalId()));
         assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApprovalException.class, () -> service.get(
                 user(approver, otherTenant), created.approvalId())).status());
+    }
+
+    @Test
+    void agentExecutionMarkersAreSavedPerApprovalAndDoNotChangeApprovalStatus() {
+        MemoryStore store = memory();
+        ApprovalService service = service(store);
+        ApprovalViews.ApprovalView created = service.create(user(submitter, tenant), contract, null);
+
+        service.recordExecutionStarted(user(submitter, tenant), created.approvalId());
+        service.recordExecutionFailed(user(submitter, tenant), created.approvalId());
+
+        assertEquals(List.of("run_started", "run_failed"), store.executionEvents.get(created.approvalId()));
+        assertEquals("failed", store.executionStates.get(created.approvalId()));
+        assertEquals("pending", service.get(user(approver, tenant), created.approvalId()).status());
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApprovalException.class,
+                () -> service.recordExecutionFailed(user(submitter, otherTenant), created.approvalId())).status());
+    }
+
+    @Test
+    void centerListRequiresApprovalPermission() {
+        MemoryStore store = memory();
+        ApprovalService service = service(store);
+        assertEquals(List.of(), service.listCenter(user(approver, tenant)));
+        assertEquals(HttpStatus.FORBIDDEN, assertThrows(ApprovalException.class,
+                () -> service.listCenter(user(submitter, tenant))).status());
     }
 
     @Test
@@ -192,6 +219,8 @@ class ApprovalServiceTest {
         private final Map<UUID, Set<String>> permissions = new HashMap<>();
         private final Map<UUID, String> contracts = new HashMap<>();
         private final Map<UUID, UUID> contractTenants = new HashMap<>();
+        private final Map<UUID, List<String>> executionEvents = new HashMap<>();
+        private final Map<UUID, String> executionStates = new HashMap<>();
         private UUID tenant;
 
         @Override
@@ -258,6 +287,11 @@ class ApprovalServiceTest {
         }
 
         @Override
+        public List<ApprovalViews.ApprovalCenterView> listCenter() {
+            return List.of();
+        }
+
+        @Override
         public boolean decide(UUID approvalId, int version, String status, String decision, UUID actor, String reason) {
             synchronized (lock) {
                 ApprovalTask current = tasks.get(approvalId);
@@ -288,6 +322,17 @@ class ApprovalServiceTest {
                     current.threadId(), current.status(), current.decision(), current.reason(),
                     current.requestedBy(), current.decidedBy(), current.version(), current.createdAt(),
                     current.decidedAt(), current.fileId(), current.versionId(), reviewJson));
+            return true;
+        }
+
+        @Override
+        public boolean appendExecutionEvent(UUID approvalId, String event, String state) {
+            ApprovalTask task = tasks.get(approvalId);
+            if (task == null || !task.tenantId().equals(tenant)) {
+                return false;
+            }
+            executionEvents.computeIfAbsent(approvalId, ignored -> new ArrayList<>()).add(event);
+            executionStates.put(approvalId, state);
             return true;
         }
 

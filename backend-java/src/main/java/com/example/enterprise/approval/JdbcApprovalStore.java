@@ -1,6 +1,7 @@
 package com.example.enterprise.approval;
 
 import com.example.enterprise.approval.ApprovalViews.AuditView;
+import com.example.enterprise.approval.ApprovalViews.ApprovalCenterView;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -93,17 +94,39 @@ final class JdbcApprovalStore implements ApprovalStore {
     public boolean recordReview(UUID approvalId, String reviewJson) {
         if (jdbc.update("""
                 update business.approval_task
-                set review_result = cast(? as jsonb), updated_at = now()
-                where id = ? and tenant_id = ?::uuid and review_result is null
+                set review_result = cast(? as jsonb) || case
+                    when review_result ? '_execution'
+                        then jsonb_build_object('_execution', review_result -> '_execution')
+                    else '{}'::jsonb
+                    end,
+                    updated_at = now()
+                where id = ? and tenant_id = ?::uuid
+                  and (review_result is null or review_result ->> 'source' is null)
                 """, reviewJson, approvalId, currentTenant()) == 1) {
             return true;
         }
         Boolean stored = jdbc.query("""
-                select review_result is not null
+                select review_result ->> 'source' = 'ingested_document'
                 from business.approval_task
                 where id = ? and tenant_id = ?::uuid
                 """, rs -> rs.next() ? rs.getBoolean(1) : null, approvalId, currentTenant());
         return Boolean.TRUE.equals(stored);
+    }
+
+    @Override
+    public boolean appendExecutionEvent(UUID approvalId, String event, String state) {
+        return jdbc.update("""
+                update business.approval_task
+                set review_result = coalesce(review_result, '{}'::jsonb) || jsonb_build_object(
+                    '_execution', jsonb_build_object(
+                        'state', ?,
+                        'events', coalesce(review_result #> '{_execution,events}', '[]'::jsonb)
+                            || jsonb_build_array(jsonb_build_object('event', ?, 'recordedAt', now()))
+                    )
+                ),
+                updated_at = now()
+                where id = ? and tenant_id = ?::uuid
+                """, state, event, approvalId, currentTenant()) == 1;
     }
 
     @Override
@@ -116,6 +139,59 @@ final class JdbcApprovalStore implements ApprovalStore {
     public List<ApprovalTask> listPending() {
         return jdbc.query(selectTask() + " where tenant_id = ?::uuid and status = 'pending' order by created_at desc, id desc",
                 (rs, rowNum) -> mapTask(rs), currentTenant());
+    }
+
+    @Override
+    public List<ApprovalCenterView> listCenter() {
+        return jdbc.query("""
+                select a.id, a.contract_id, c.contract_no, c.title, a.status, a.created_at, a.decided_at,
+                       coalesce(bound_report.valid_report, false) as report_available,
+                       case when bound_report.valid_report then a.review_result ->> 'method' end as review_method,
+                       case when bound_report.valid_report then a.review_result ->> 'modelReviewStatus' end as model_review_status,
+                       case
+                           when bound_report.valid_report and jsonb_typeof(a.review_result -> 'risks') = 'array'
+                               then jsonb_array_length(a.review_result -> 'risks')
+                           when bound_report.valid_report and a.review_result ->> 'method' = 'keyword_fallback'
+                                and jsonb_typeof(a.review_result -> 'findings') = 'array'
+                               then (select count(*)::integer
+                                     from jsonb_array_elements(a.review_result -> 'findings') as finding(value)
+                                     where finding.value ->> 'code' <> 'ingested_text')
+                           else null
+                       end as risk_count,
+                       case when bound_report.valid_report
+                           then a.review_result -> 'findings' -> 0 ->> 'message'
+                       end as review_conclusion,
+                       a.review_result #>> '{_execution,state}' as execution_state,
+                       a.review_result #>> '{_execution,events,-1,event}' as latest_execution_event,
+                       a.review_result #>> '{_execution,events,-1,recordedAt}' as execution_updated_at
+                from business.approval_task a
+                join business.contract c on c.id = a.contract_id and c.tenant_id = a.tenant_id
+                cross join lateral (
+                    select a.review_result ->> 'source' = 'ingested_document'
+                           and a.review_result ->> 'contractId' = a.contract_id::text
+                           and (a.file_id is null or a.review_result ->> 'fileId' = a.file_id::text)
+                           and (a.version_id is null or a.review_result ->> 'versionId' = a.version_id::text)
+                           as valid_report
+                ) bound_report
+                where a.tenant_id = ?::uuid
+                order by a.created_at desc, a.id desc
+                limit 100
+                """, (rs, rowNum) -> new ApprovalCenterView(
+                rs.getObject("id", UUID.class),
+                rs.getObject("contract_id", UUID.class),
+                rs.getString("contract_no"),
+                rs.getString("title"),
+                rs.getString("status"),
+                instant(rs, "created_at"),
+                instant(rs, "decided_at"),
+                rs.getBoolean("report_available"),
+                rs.getString("review_method"),
+                rs.getString("model_review_status"),
+                (Integer) rs.getObject("risk_count"),
+                rs.getString("review_conclusion"),
+                rs.getString("execution_state"),
+                rs.getString("latest_execution_event"),
+                nullableInstant(rs.getString("execution_updated_at"))), currentTenant());
     }
 
     @Override
@@ -199,5 +275,9 @@ final class JdbcApprovalStore implements ApprovalStore {
             return timestamp.toInstant();
         }
         return OffsetDateTime.parse(value.toString()).toInstant();
+    }
+
+    private static Instant nullableInstant(String value) {
+        return value == null ? null : OffsetDateTime.parse(value).toInstant();
     }
 }

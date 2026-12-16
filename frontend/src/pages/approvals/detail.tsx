@@ -1,7 +1,7 @@
 import { Alert, Button, Card, Descriptions, Input, Modal, Space, Typography } from 'antd';
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { approveApproval, fetchApproval, rejectApproval } from '../../api/approvals';
+import { approveApproval, fetchApproval, fetchApprovalAudits, rejectApproval } from '../../api/approvals';
 import { fetchContract, type ContractView } from '../../api/contracts';
 import type { SseFrame } from '../../api/sse';
 import { streamApprovalResume, streamApprovalRun } from '../../api/reviews';
@@ -13,12 +13,15 @@ import {
   formatApprovalTime,
   rejectReasonError,
   storedReview,
+  storedExecutionState,
   submitDecision,
+  type ApprovalAuditView,
   type ApprovalView,
 } from '../../approval/catalog';
 import ReviewFacts from '../../contracts/ReviewFacts';
 import { contractStatusLabel } from '../../contracts/upload';
 import { SSE_PROGRESS_NOTE, reviewEventLabel } from '../../contracts/review';
+import ApprovalProcess from './ApprovalProcess';
 
 const lock = createSubmitLock();
 
@@ -35,14 +38,26 @@ export default function ApprovalDetailPage() {
   const [feedbackType, setFeedbackType] = useState<'success' | 'error'>('success');
   const [contract, setContract] = useState<ContractView>();
   const [events, setEvents] = useState<{ event: string; label: string }[]>([]);
+  const [audits, setAudits] = useState<ApprovalAuditView[]>([]);
+  const [auditError, setAuditError] = useState<string>();
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setTask(await fetchApproval(approvalId));
+      const value = await fetchApproval(approvalId);
+      setTask(value);
       setFeedback(undefined);
+      try {
+        setAudits(await fetchApprovalAudits(approvalId));
+        setAuditError(undefined);
+      } catch (error: unknown) {
+        setAudits([]);
+        setAuditError(approvalErrorText(error));
+      }
     } catch (error: unknown) {
       setTask(undefined);
+      setAudits([]);
+      setAuditError(undefined);
       setFeedbackType('error');
       setFeedback(approvalErrorText(error));
     } finally {
@@ -92,6 +107,8 @@ export default function ApprovalDetailPage() {
     }
     try {
       setTask(await fetchApproval(id));
+      setAudits(await fetchApprovalAudits(id));
+      setAuditError(undefined);
     } catch (error: unknown) {
       setFeedbackType('error');
       setFeedback(approvalErrorText(error));
@@ -99,7 +116,9 @@ export default function ApprovalDetailPage() {
   };
 
   const retryReviewResult = async () => {
-    if (!task || task.status !== 'pending' || storedReview(task.reviewResult) || !lock.tryAcquire()) {
+    const executionState = storedExecutionState(task?.reviewResult);
+    if (!task || task.status !== 'pending' || storedReview(task.reviewResult)
+      || executionState === 'running' || executionState === 'resuming' || !lock.tryAcquire()) {
       return;
     }
     setSubmitting(true);
@@ -111,6 +130,8 @@ export default function ApprovalDetailPage() {
         setEvents((current) => [...current, { event: frame.event, label: reviewEventLabel(frame.event) }]);
       }, controller.signal);
       setTask(await fetchApproval(task.approvalId));
+      setAudits(await fetchApprovalAudits(task.approvalId));
+      setAuditError(undefined);
       setFeedbackType('success');
       setFeedback('审查结果已重新获取。');
     } catch (error: unknown) {
@@ -118,6 +139,8 @@ export default function ApprovalDetailPage() {
       setFeedback(approvalErrorText(error));
       try {
         setTask(await fetchApproval(task.approvalId));
+        setAudits(await fetchApprovalAudits(task.approvalId));
+        setAuditError(undefined);
       } catch (reloadError: unknown) {
         setFeedback(approvalErrorText(reloadError));
       }
@@ -182,6 +205,16 @@ export default function ApprovalDetailPage() {
     void applyResult(() => rejectApproval(task, reason));
   };
 
+  const savedReview = storedReview(task?.reviewResult);
+  const executionState = storedExecutionState(task?.reviewResult);
+  const reportEmptyMessage = !task
+    ? '还没有已保存的审查结果。'
+    : executionState === 'running'
+      ? 'Agent 执行已开始，报告尚未保存；目前没有结束事件，不能确认是否仍在运行。'
+      : executionState === 'failed'
+        ? 'Agent 审查已记录失败，当前没有已保存的审查报告。'
+        : '没有已保存的审查报告，也没有足够的持久化执行记录确认当前状态。';
+
   return (
     <Space direction="vertical" size={16} style={{ display: 'flex' }}>
       <Space>
@@ -225,14 +258,21 @@ export default function ApprovalDetailPage() {
                 </Descriptions.Item>
               </Descriptions>
             ) : null}
-            <ReviewFacts
-              review={storedReview(task.reviewResult)}
-              expected={{ contractId: task.contractId, fileId: task.fileId ?? undefined, versionId: task.versionId ?? undefined }}
-              approvalStatus={task.status}
-            />
-            {task.status === 'pending' && task.fileId && !storedReview(task.reviewResult) ? (
+            <Card size="small" title="智能审批过程">
+              {auditError ? <Alert type="warning" showIcon message={`审批审计记录读取失败：${auditError}`} style={{ marginBottom: 12 }} /> : null}
+              <ApprovalProcess task={task} audits={audits} />
+            </Card>
+            <Card size="small" title="智能审查报告">
+              <ReviewFacts
+                review={savedReview}
+                expected={{ contractId: task.contractId, fileId: task.fileId ?? undefined, versionId: task.versionId ?? undefined }}
+                approvalStatus={task.status}
+                emptyMessage={reportEmptyMessage}
+              />
+            </Card>
+            {task.status === 'pending' && task.fileId && !savedReview && executionState !== 'running' && executionState !== 'resuming' ? (
               <Button data-testid="retry-review-result" disabled={submitting} onClick={() => void retryReviewResult()}>
-                重新获取审查结果
+                重新获取审查报告
               </Button>
             ) : null}
             <div data-testid="resume-events">

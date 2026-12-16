@@ -4,6 +4,7 @@ import com.example.enterprise.auth.AuthenticatedUser;
 import com.example.enterprise.common.request.RequestIds;
 import com.example.enterprise.common.response.ApiResponse;
 import com.example.enterprise.approval.ApprovalViews.ApprovalView;
+import com.example.enterprise.approval.ApprovalViews.ApprovalCenterView;
 import com.example.enterprise.approval.ApprovalViews.AuditView;
 import com.example.enterprise.contract.ContractException;
 import com.example.enterprise.integration.agent.AgentServiceException;
@@ -69,6 +70,14 @@ public class ApprovalController {
         return ApiResponse.success(approvals.listPending(currentUser()));
     }
 
+    @GetMapping(params = "status=all")
+    public ApiResponse<List<ApprovalCenterView>> center(@RequestParam Map<String, String> query) {
+        if (query.size() != 1 || !query.containsKey("status")) {
+            throw new ApprovalException(HttpStatus.BAD_REQUEST, "请求参数不合法");
+        }
+        return ApiResponse.success(approvals.listCenter(currentUser()));
+    }
+
     @GetMapping("/{approvalId}")
     public ApiResponse<ApprovalView> get(@PathVariable UUID approvalId) {
         return ApiResponse.success(approvals.get(currentUser(), approvalId));
@@ -81,18 +90,32 @@ public class ApprovalController {
 
     @PostMapping(value = "/{approvalId}/run", produces = "text/event-stream")
     public void run(@PathVariable UUID approvalId, HttpServletResponse response) {
+        boolean executionStarted = false;
+        boolean executionPersisted = false;
+        AuthenticatedUser user = null;
         try {
-            ApprovalView view = approvals.requireRunnable(currentUser(), approvalId);
+            user = currentUser();
+            ApprovalView view = approvals.requireRunnable(user, approvalId);
+            approvals.recordExecutionStarted(user, approvalId);
+            executionStarted = true;
             String events = notify("start", view);
-            approvals.recordReviewEvent(currentUser(), view.approvalId(), events);
+            approvals.recordReviewEvent(user, view.approvalId(), events);
+            executionPersisted = true;
             writeSse(response, events);
         } catch (ApprovalException exception) {
+            recordRunFailure(user, approvalId, executionStarted && !executionPersisted);
             writeStreamFailure(response, exception.status().value(), exception.getMessage());
         } catch (ContractException exception) {
+            recordRunFailure(user, approvalId, executionStarted && !executionPersisted);
             writeStreamFailure(response, exception.status().value(), exception.getMessage());
         } catch (AgentServiceException exception) {
+            recordRunFailure(user, approvalId, executionStarted && !executionPersisted);
             String message = exception.getMessage() == null ? "Agent 服务不可用" : exception.getMessage();
             writeStreamFailure(response, exception.getStatus().value(), message);
+        } catch (RuntimeException exception) {
+            recordRunFailure(user, approvalId, executionStarted && !executionPersisted);
+            log.warn("Approval run failed unexpectedly");
+            writeStreamFailure(response, HttpStatus.BAD_GATEWAY.value(), "审查流程无法完成");
         }
     }
 
@@ -112,16 +135,31 @@ public class ApprovalController {
 
     @PostMapping(value = "/{approvalId}/resume", produces = "text/event-stream")
     public void resume(@PathVariable UUID approvalId, HttpServletResponse response) {
+        AuthenticatedUser user = null;
+        boolean resumeStarted = false;
+        boolean resumePersisted = false;
         try {
-            ApprovalView view = approvals.requireDecided(currentUser(), approvalId);
-            writeSse(response, notify("resume", view));
+            user = currentUser();
+            ApprovalView view = approvals.requireDecided(user, approvalId);
+            resumeStarted = true;
+            String events = notify("resume", view);
+            approvals.recordWorkflowEvents(user, approvalId, events);
+            resumePersisted = true;
+            writeSse(response, events);
         } catch (ApprovalException exception) {
+            recordResumeFailure(user, approvalId, resumeStarted && !resumePersisted);
             writeStreamFailure(response, exception.status().value(), exception.getMessage());
         } catch (ContractException exception) {
+            recordResumeFailure(user, approvalId, resumeStarted && !resumePersisted);
             writeStreamFailure(response, exception.status().value(), exception.getMessage());
         } catch (AgentServiceException exception) {
+            recordResumeFailure(user, approvalId, resumeStarted && !resumePersisted);
             String message = exception.getMessage() == null ? "Agent 服务不可用" : exception.getMessage();
             writeStreamFailure(response, exception.getStatus().value(), message);
+        } catch (RuntimeException exception) {
+            recordResumeFailure(user, approvalId, resumeStarted && !resumePersisted);
+            log.warn("Approval resume failed unexpectedly");
+            writeStreamFailure(response, HttpStatus.BAD_GATEWAY.value(), "工作流恢复失败");
         }
     }
 
@@ -139,11 +177,36 @@ public class ApprovalController {
     private void resumeSaved(ApprovalView view) {
         try {
             AuthenticatedUser user = currentUser();
-            notifier.resume(user.tenantId(), view.requestedBy(), view.approvalId());
+            String events = notifier.resume(user.tenantId(), view.requestedBy(), view.approvalId());
+            approvals.recordWorkflowEvents(user, view.approvalId(), events);
         } catch (AgentResumeException exception) {
+            recordResumeFailure(currentUser(), view.approvalId(), true);
             throw new SavedDecisionResumeException(view, exception.detail());
         } catch (RuntimeException exception) {
+            recordResumeFailure(currentUser(), view.approvalId(), true);
             throw new SavedDecisionResumeException(view, "工作流恢复失败");
+        }
+    }
+
+    private void recordRunFailure(AuthenticatedUser user, UUID approvalId, boolean started) {
+        if (!started || user == null) {
+            return;
+        }
+        try {
+            approvals.recordExecutionFailed(user, approvalId);
+        } catch (RuntimeException exception) {
+            log.warn("Unable to persist approval execution failure marker");
+        }
+    }
+
+    private void recordResumeFailure(AuthenticatedUser user, UUID approvalId, boolean started) {
+        if (user == null || !started) {
+            return;
+        }
+        try {
+            approvals.recordExecutionResumeFailed(user, approvalId);
+        } catch (RuntimeException exception) {
+            log.warn("Unable to persist approval resume failure marker");
         }
     }
 

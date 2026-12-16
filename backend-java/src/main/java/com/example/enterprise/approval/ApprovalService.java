@@ -1,6 +1,7 @@
 package com.example.enterprise.approval;
 
 import com.example.enterprise.approval.ApprovalViews.ApprovalView;
+import com.example.enterprise.approval.ApprovalViews.ApprovalCenterView;
 import com.example.enterprise.approval.ApprovalViews.AuditView;
 import com.example.enterprise.approval.ApprovalViews.InternalApproval;
 import com.example.enterprise.auth.AuthenticatedUser;
@@ -139,21 +140,71 @@ public class ApprovalService {
     }
 
     public void recordReviewEvent(AuthenticatedUser user, UUID approvalId, String events) {
+        persistAgentEvents(user, approvalId, events, true);
+    }
+
+    public void recordWorkflowEvents(AuthenticatedUser user, UUID approvalId, String events) {
+        persistAgentEvents(user, approvalId, events, false);
+    }
+
+    private void persistAgentEvents(AuthenticatedUser user, UUID approvalId, String events, boolean requireReport) {
         String review = reviewEvent(events);
+        List<String> names = eventNames(events);
         inTenant(user, () -> {
             ApprovalTask task = store.find(approvalId)
                     .orElseThrow(() -> new ApprovalException(HttpStatus.NOT_FOUND, "审批任务不存在"));
             if (review == null) {
-                if (task.fileId() != null && task.reviewResult() == null) {
+                if (requireReport && task.fileId() != null && !hasPersistedReport(task.reviewResult())) {
                     throw new ApprovalException(HttpStatus.BAD_GATEWAY, "没有收到合同审查结果");
                 }
-                return null;
+            } else {
+                if (!reviewMatches(task, review)) {
+                    throw new ApprovalException(HttpStatus.CONFLICT, "审查结果与合同文件不一致");
+                }
+                if (!store.recordReview(approvalId, review)) {
+                    throw new ApprovalException(HttpStatus.CONFLICT, "审查结果与合同文件不一致");
+                }
             }
-            if (!reviewMatches(task, review)) {
-                throw new ApprovalException(HttpStatus.CONFLICT, "审查结果与合同文件不一致");
+            for (String name : names) {
+                if ("run_started".equals(name)) {
+                    continue;
+                }
+                String state = executionState(name);
+                if (state != null && !store.appendExecutionEvent(approvalId, name, state)) {
+                    throw new ApprovalException(HttpStatus.CONFLICT, "审批任务不存在");
+                }
             }
-            if (!store.recordReview(approvalId, review)) {
-                throw new ApprovalException(HttpStatus.CONFLICT, "审查结果与合同文件不一致");
+            return null;
+        });
+    }
+
+    public void recordExecutionStarted(AuthenticatedUser user, UUID approvalId) {
+        recordExecutionEvent(user, approvalId, "run_started", "running");
+    }
+
+    public void recordExecutionFailed(AuthenticatedUser user, UUID approvalId) {
+        recordExecutionEvent(user, approvalId, "run_failed", "failed");
+    }
+
+    public void recordExecutionResumeFailed(AuthenticatedUser user, UUID approvalId) {
+        recordExecutionEvent(user, approvalId, "resume_failed", "resume_failed");
+    }
+
+    private void recordExecutionEvent(AuthenticatedUser user, UUID approvalId, String event, String state) {
+        inTenant(user, () -> {
+            ApprovalTask task = visible(user, approvalId);
+            if (!task.requestedBy().equals(user.userId())) {
+                throw new ApprovalException(HttpStatus.FORBIDDEN, "无权更新该审批流程");
+            }
+            if ("run_started".equals(event) && !"pending".equals(task.status())) {
+                throw new ApprovalException(HttpStatus.CONFLICT, "审批任务不在待处理状态");
+            }
+            if ("resume_failed".equals(event)
+                    && !"approved".equals(task.status()) && !"rejected".equals(task.status())) {
+                throw new ApprovalException(HttpStatus.CONFLICT, "审批尚未完成");
+            }
+            if (!store.appendExecutionEvent(approvalId, event, state)) {
+                throw new ApprovalException(HttpStatus.NOT_FOUND, "审批任务不存在");
             }
             return null;
         });
@@ -163,6 +214,13 @@ public class ApprovalService {
         return inTenant(user, () -> {
             require(user, DECIDE);
             return store.listPending().stream().map(ApprovalTask::view).toList();
+        });
+    }
+
+    public List<ApprovalCenterView> listCenter(AuthenticatedUser user) {
+        return inTenant(user, () -> {
+            require(user, DECIDE);
+            return store.listCenter();
         });
     }
 
@@ -330,6 +388,61 @@ public class ApprovalService {
         } catch (JsonProcessingException exception) {
             return false;
         }
+    }
+
+    private boolean hasPersistedReport(String reviewResult) {
+        if (reviewResult == null) {
+            return false;
+        }
+        try {
+            JsonNode node = json.readTree(reviewResult);
+            return node != null && node.isObject() && "ingested_document".equals(node.path("source").asText());
+        } catch (JsonProcessingException exception) {
+            return false;
+        }
+    }
+
+    private static String executionState(String event) {
+        return switch (event) {
+            case "review_ready" -> "review_ready";
+            case "approval_required" -> "waiting_for_approval";
+            case "run_resumed" -> "resuming";
+            case "approval_completed" -> "decision_recorded";
+            case "run_completed" -> "completed";
+            default -> null;
+        };
+    }
+
+    private static List<String> eventNames(String events) {
+        if (events == null || events.isBlank()) {
+            return List.of();
+        }
+        List<String> result = new java.util.ArrayList<>();
+        String eventName = null;
+        for (String raw : events.split("\\R", -1)) {
+            if (raw.isEmpty()) {
+                if (isPersistedAgentEvent(eventName)) {
+                    result.add(eventName);
+                }
+                eventName = null;
+            } else if (raw.startsWith("event:")) {
+                eventName = raw.substring("event:".length()).trim();
+            }
+        }
+        if (isPersistedAgentEvent(eventName)) {
+            result.add(eventName);
+        }
+        return List.copyOf(result);
+    }
+
+    private static boolean isPersistedAgentEvent(String event) {
+        return "run_started".equals(event)
+                || "review_ready".equals(event)
+                || "approval_required".equals(event)
+                || "run_resumed".equals(event)
+                || "approval_completed".equals(event)
+                || "run_completed".equals(event)
+                || "resume_failed".equals(event);
     }
 
     private static String reviewEvent(String events) {

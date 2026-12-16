@@ -1,6 +1,7 @@
 package com.example.enterprise.approval;
 
 import com.example.enterprise.approval.ApprovalViews.AuditView;
+import com.example.enterprise.approval.ApprovalViews.ApprovalCenterView;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -21,9 +22,13 @@ interface ApprovalStore {
 
     boolean recordReview(UUID approvalId, String reviewJson);
 
+    boolean appendExecutionEvent(UUID approvalId, String event, String state);
+
     Optional<ApprovalTask> find(UUID approvalId);
 
     List<ApprovalTask> listPending();
+
+    List<ApprovalCenterView> listCenter();
 
     boolean decide(UUID approvalId, int version, String status, String decision, UUID actor, String reason);
 

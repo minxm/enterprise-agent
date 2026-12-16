@@ -1,7 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RequestError, request } from './request';
-import { APPROVALS_PATH, approveApproval, fetchApproval, fetchPendingApprovals, rejectApproval } from './approvals';
-import type { ApprovalView } from '../approval/catalog';
+import {
+  APPROVALS_PATH,
+  approveApproval,
+  fetchApproval,
+  fetchApprovalAudits,
+  fetchApprovalCenter,
+  fetchPendingApprovals,
+  rejectApproval,
+} from './approvals';
+import type { ApprovalAuditView, ApprovalView } from '../approval/catalog';
 
 const task: ApprovalView = {
   approvalId: '00000000-0000-4000-8000-0000000000a1',
@@ -40,6 +48,51 @@ describe('approval java client', () => {
     vi.spyOn(request, 'get').mockResolvedValue(ok([]));
 
     await expect(fetchPendingApprovals()).resolves.toEqual([]);
+  });
+
+  it('loads the enriched recent approval center list', async () => {
+    const centerItem = {
+      approvalId: task.approvalId,
+      contractId: task.contractId,
+      contractNo: 'HT-001',
+      contractTitle: '采购合同',
+      status: 'pending',
+      reportAvailable: true,
+      reviewMethod: 'model_structured_partial',
+      modelReviewStatus: 'partial',
+      riskCount: 2,
+      reviewConclusion: '部分审查结论',
+      executionState: 'waiting_for_approval',
+      latestExecutionEvent: 'approval_required',
+      executionUpdatedAt: '2026-12-15T10:00:00Z',
+    };
+    const get = vi.spyOn(request, 'get').mockResolvedValue(ok([centerItem]));
+
+    await expect(fetchApprovalCenter()).resolves.toEqual([centerItem]);
+    expect(get).toHaveBeenCalledWith(APPROVALS_PATH, { params: { status: 'all' } });
+  });
+
+  it('loads persistent audit entries for the selected approval id', async () => {
+    const audit: ApprovalAuditView = {
+      auditId: 'audit-1',
+      actorUserId: 'user-1',
+      action: 'approval.create',
+      detail: '{}',
+      createdAt: '2026-12-15T10:00:00Z',
+    };
+    const get = vi.spyOn(request, 'get').mockResolvedValue(ok([audit]));
+
+    await expect(fetchApprovalAudits(task.approvalId)).resolves.toEqual([audit]);
+    expect(get).toHaveBeenCalledWith(`${APPROVALS_PATH}/${task.approvalId}/audits`);
+  });
+
+  it('surfaces a process-query error without discarding approval report fetches', async () => {
+    vi.spyOn(request, 'get').mockRejectedValue(new RequestError('无权执行该操作', 403));
+
+    await expect(fetchApprovalAudits(task.approvalId)).rejects.toMatchObject({
+      status: 403,
+      message: '无权执行该操作',
+    });
   });
 
   it('surfaces a list failure without inventing rows', async () => {
