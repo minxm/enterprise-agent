@@ -95,7 +95,7 @@ final class JdbcApprovalStore implements ApprovalStore {
         if (jdbc.update("""
                 update business.approval_task
                 set review_result = cast(? as jsonb) || case
-                    when review_result ? '_execution'
+                    when review_result ?? '_execution'
                         then jsonb_build_object('_execution', review_result -> '_execution')
                     else '{}'::jsonb
                     end,
