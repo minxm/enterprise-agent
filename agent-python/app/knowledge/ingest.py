@@ -47,6 +47,7 @@ class _PreparedDocument:
     document_name: str
     file_id: UUID | None
     file_type: str
+    source_encoding: str | None
     checksum: str
     chunks: tuple[TextChunk, ...]
 
@@ -87,6 +88,7 @@ def _prepare(document: IngestDocument) -> _PreparedDocument:
         document_name=document_name,
         file_id=file_id,
         file_type=extracted.file_type,
+        source_encoding=extracted.source_encoding,
         checksum=checksum,
         chunks=chunks,
     )
@@ -172,8 +174,8 @@ def _insert_document(cursor: object, prepared: _PreparedDocument) -> UUID | None
         statement = """
             insert into agent.knowledge_document (
                 tenant_id, document_name, file_id, file_type,
-                file_checksum, status, total_chunks
-            ) values (%s, %s, null, %s, %s, 'ready', %s)
+                source_encoding, file_checksum, status, total_chunks
+            ) values (%s, %s, null, %s, %s, %s, 'ready', %s)
             on conflict (tenant_id, file_checksum) where file_id is null do nothing
             returning id
         """
@@ -181,6 +183,7 @@ def _insert_document(cursor: object, prepared: _PreparedDocument) -> UUID | None
             prepared.tenant_id,
             prepared.document_name,
             prepared.file_type,
+            prepared.source_encoding,
             prepared.checksum,
             len(prepared.chunks),
         )
@@ -188,8 +191,8 @@ def _insert_document(cursor: object, prepared: _PreparedDocument) -> UUID | None
         statement = """
             insert into agent.knowledge_document (
                 tenant_id, document_name, file_id, file_type,
-                file_checksum, status, total_chunks
-            ) values (%s, %s, %s, %s, %s, 'ready', %s)
+                source_encoding, file_checksum, status, total_chunks
+            ) values (%s, %s, %s, %s, %s, %s, 'ready', %s)
             on conflict (tenant_id, file_id) where file_id is not null do nothing
             returning id
         """
@@ -198,6 +201,7 @@ def _insert_document(cursor: object, prepared: _PreparedDocument) -> UUID | None
             prepared.document_name,
             prepared.file_id,
             prepared.file_type,
+            prepared.source_encoding,
             prepared.checksum,
             len(prepared.chunks),
         )
@@ -214,6 +218,7 @@ def _replace_document(cursor: object, prepared: _PreparedDocument, document_id: 
         update agent.knowledge_document
         set document_name = %s,
             file_type = %s,
+            source_encoding = %s,
             file_checksum = %s,
             total_chunks = %s,
             updated_at = now()
@@ -222,6 +227,7 @@ def _replace_document(cursor: object, prepared: _PreparedDocument, document_id: 
         (
             prepared.document_name,
             prepared.file_type,
+            prepared.source_encoding,
             prepared.checksum,
             len(prepared.chunks),
             document_id,
@@ -256,6 +262,7 @@ def _insert_chunks(cursor: object, prepared: _PreparedDocument, document_id: UUI
                         "char_start": chunk.char_start,
                         "char_end": chunk.char_end,
                         "file_type": prepared.file_type,
+                        "source_encoding": prepared.source_encoding,
                     }
                 ),
             )

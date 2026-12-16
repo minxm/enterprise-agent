@@ -14,7 +14,11 @@ from app.clients.java_backend.file_client import FileFetchError, FilePayload, Ja
 from app.documents.extract import (
     DocumentParseError,
     DocumentValidationError,
+    EmptyTextFileError,
     NoExtractableTextError,
+    TextControlCharacterError,
+    TextEncodingError,
+    TextLengthError,
     UnsupportedDocumentTypeError,
     extract_document,
 )
@@ -124,6 +128,14 @@ def _document_name(filename: str, file_type: str) -> str:
 
 
 def _failure_message(stage: str, exc: Exception) -> str:
+    if isinstance(exc, TextEncodingError):
+        return "TXT 编码无法识别，请另存为 UTF-8 或 GB18030 后重试"
+    if isinstance(exc, EmptyTextFileError):
+        return "TXT 文件为空或只包含空白字符"
+    if isinstance(exc, TextLengthError):
+        return "TXT 文本超过处理长度限制"
+    if isinstance(exc, TextControlCharacterError):
+        return "TXT 文件包含不支持的控制字符"
     if isinstance(exc, (DocumentValidationError, UnsupportedDocumentTypeError, NoExtractableTextError)):
         return "文档解析失败"
     if isinstance(exc, DocumentParseError):

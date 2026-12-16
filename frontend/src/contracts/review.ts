@@ -79,7 +79,8 @@ export function findingCategory(code: string | undefined): string {
 }
 
 export function supportsKnowledge(extension: string | undefined): boolean {
-  return extension === 'pdf' || extension === 'docx';
+  const normalized = extension?.toLowerCase();
+  return normalized === 'pdf' || normalized === 'docx' || normalized === 'txt';
 }
 
 export function canCreateContractVersion(status: string): boolean {
@@ -158,7 +159,7 @@ export function canStartReview(input: {
     return { allowed: false, reason: '合同当前不能提交审批' };
   }
   if (!supportsKnowledge(input.extension)) {
-    return { allowed: false, reason: '只有 PDF 或 DOCX 可以发起审查' };
+    return { allowed: false, reason: 'PDF、DOCX 或 TXT 文件支持智能审查' };
   }
   if (input.knowledgeStatus !== 'ready') {
     return { allowed: false, reason: '知识入库尚未完成' };

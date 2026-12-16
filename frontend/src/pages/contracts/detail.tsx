@@ -315,7 +315,11 @@ export default function ContractDetailPage() {
                     知识入库：{knowledgeLine(record)}
                   </Typography.Text>
                 ) : (
-                  <Typography.Text type="secondary">该文件类型不能入库</Typography.Text>
+                  <Typography.Text type="secondary">
+                    {file.extension.toLowerCase() === 'doc'
+                      ? 'DOC 当前仅支持上传存档，不能入库或发起智能审查'
+                      : '该文件类型不能入库或发起智能审查'}
+                  </Typography.Text>
                 )}
                 {view?.knowledgeStatus === 'failed' && view.error ? (
                   <Alert type="error" showIcon message={view.error} />

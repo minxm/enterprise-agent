@@ -12,6 +12,8 @@ from app.agents.contract_review.model_review import plan_batches
 from app.agents.contract_review.service import ContractReviewService, ReviewFlowError, checkpoint_thread_id
 from app.agents.contract_review.text import ContractChunk, build_review
 from app.core.config import Settings
+from app.documents.extract import extract_document
+from app.knowledge.chunking import chunk_text
 from app.models.chat import ChatAPIError
 from test_contract_review_graph import BoundText, Directory, _events, _task
 
@@ -272,6 +274,48 @@ def test_batches_cover_every_chunk_and_cannot_quote_another_batch():
     foreign = _chunk("other file sentence.", 9, str(uuid4()))
     assert foreign.content not in json.dumps(review)
     assert review["modelBatchSummary"] == {"total": 3, "succeeded": 3, "failed": 0}
+
+
+def test_txt_chunks_enter_model_review_and_quotes_remain_bound_to_their_chunk():
+    lines = [f"第{i:03d}条付款：甲方应支付人民币{1000 + i}元，乙方按期交付。" for i in range(100)]
+    raw_text = "\r\n".join(lines)
+    extracted = extract_document(b"\xef\xbb\xbf" + raw_text.encode("utf-8"), "txt")
+    text_chunks = chunk_text(extracted.text)
+    chunks = [
+        _chunk(item.content, index=item.chunk_index)
+        for item in text_chunks
+    ]
+    chosen, excerpt = next(
+        (chunk, line)
+        for chunk in chunks
+        for line in lines
+        if line in chunk.content and sum(line in other.content for other in chunks) == 1
+    )
+    task = _task(file_id=str(uuid4()), version_id=str(uuid4()))
+
+    valid_chat = Chat(lambda _user: json.dumps({"risks": [_risk(chosen, original_text=excerpt)]}, ensure_ascii=False))
+    valid_service, _, _ = _service(task, Chunks(chunks), valid_chat)
+    valid_review = _review(valid_service, task)
+
+    assert valid_review["method"] == "model_structured"
+    assert valid_review["chunkCount"] == len(text_chunks)
+    assert valid_review["risks"][0]["chunk_id"] == chosen.chunk_id
+    assert valid_review["risks"][0]["chunk_index"] == chosen.chunk_index
+    assert valid_review["risks"][0]["original_text"] == excerpt
+    assert excerpt in chosen.content
+
+    wrong_chunk = next(chunk for chunk in chunks if chunk.chunk_id != chosen.chunk_id)
+    invalid_chat = Chat(
+        lambda _user: json.dumps(
+            {"risks": [_risk(wrong_chunk, original_text=excerpt)]},
+            ensure_ascii=False,
+        )
+    )
+    invalid_service, _, _ = _service(task, Chunks(chunks), invalid_chat)
+    invalid_review = _review(invalid_service, task)
+
+    assert invalid_review["method"] == "keyword_fallback"
+    assert "risks" not in invalid_review
 
 
 def test_schema_failure_gets_one_extra_attempt_and_can_finish_completely():

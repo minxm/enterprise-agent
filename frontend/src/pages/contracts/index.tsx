@@ -277,7 +277,7 @@ export default function ContractsPage() {
         合同管理
       </Typography.Title>
       <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-        这里管理合同、文件和版本。选择 PDF、DOCX、DOC 或 TXT，大小不超过 20 MB。文件只提交到 Java 上传接口。{STORAGE_STATUS_NOTE}
+        这里管理合同、文件和版本。PDF、DOCX、DOC、TXT 均可上传，大小不超过 20 MB；PDF、DOCX、TXT 可进入知识入库和智能审查，DOC 当前仅支持存档。TXT 支持 UTF-8、UTF-8 BOM、GB18030，正文最多 100,000 字符。{STORAGE_STATUS_NOTE}
         智能审核在单独的审核页进行。
       </Typography.Paragraph>
       <Card title="上传合同文件">

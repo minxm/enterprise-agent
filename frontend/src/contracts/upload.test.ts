@@ -24,9 +24,11 @@ const draft = {
 };
 
 describe('contract file selection', () => {
-  it('accepts pdf and docx names within the backend size limit', () => {
+  it('accepts reviewable text formats and archived Word formats within the backend size limit', () => {
     expect(validateSelectedFile({ name: '合同.PDF', size: 12 })).toBeUndefined();
     expect(validateSelectedFile({ name: '..\\notes.docx', size: MAX_UPLOAD_BYTES })).toBeUndefined();
+    expect(validateSelectedFile({ name: '合同.txt', size: 12 })).toBeUndefined();
+    expect(validateSelectedFile({ name: '旧版合同.doc', size: 12 })).toBeUndefined();
     expect(extensionOf('..\\notes.docx')).toBe('docx');
   });
 

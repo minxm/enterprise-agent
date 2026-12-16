@@ -1,3 +1,4 @@
+import codecs
 import inspect
 import zipfile
 from io import BytesIO
@@ -8,10 +9,15 @@ from pypdf import PdfWriter
 
 from app.documents.extract import (
     MAX_DOCUMENT_BYTES,
+    MAX_TEXT_CHARACTERS,
     DocumentExtractionResult,
     DocumentParseError,
     DocumentValidationError,
+    EmptyTextFileError,
     NoExtractableTextError,
+    TextControlCharacterError,
+    TextEncodingError,
+    TextLengthError,
     UnsupportedDocumentTypeError,
     extract_document,
 )
@@ -73,6 +79,9 @@ def test_oversized_document_is_rejected():
     with pytest.raises(DocumentValidationError, match="超出限制"):
         extract_document(payload, "pdf")
 
+    with pytest.raises(DocumentValidationError, match="超出限制"):
+        extract_document(b"a" * (MAX_DOCUMENT_BYTES + 1), "txt")
+
 
 def test_docx_paragraph_is_extracted():
     result = extract_document(_docx(paragraphs=["合同正文"]), "docx")
@@ -90,6 +99,59 @@ def test_docx_table_text_is_extracted():
     assert "甲方" in result.text
     assert "乙方" in result.text
     assert "\t" in result.text
+
+
+def test_utf8_txt_is_decoded_and_newlines_are_normalized():
+    source = "甲方：应于 2026 年付款，金额￥1,000.50。\r\n乙方：承担保密义务。\r特殊字符🙂\n"
+    result = extract_document(source.encode("utf-8"), "txt")
+
+    assert result.text == source.replace("\r\n", "\n").replace("\r", "\n")
+    assert result.file_type == "txt"
+    assert result.source_encoding == "utf-8"
+    assert "￥1,000.50。" in result.text
+    assert "🙂" in result.text
+
+
+def test_utf8_bom_is_removed_and_encoding_is_recorded():
+    result = extract_document(codecs.BOM_UTF8 + "合同正文。\r\n".encode("utf-8"), "txt")
+
+    assert result.text == "合同正文。\n"
+    assert not result.text.startswith("\ufeff")
+    assert result.source_encoding == "utf-8-sig"
+
+
+def test_gb18030_chinese_txt_is_decoded_strictly():
+    source = "甲方应于2026年12月31日前付款，乙方承担保密义务。"
+    result = extract_document(source.encode("gb18030"), "TXT")
+
+    assert result.text == source
+    assert result.source_encoding == "gb18030"
+
+
+def test_invalid_txt_encoding_and_invalid_bom_fail_without_replacement():
+    with pytest.raises(TextEncodingError, match="编码无法识别"):
+        extract_document(b"\xff\xff\x81", "txt")
+    with pytest.raises(TextEncodingError, match="编码无法识别"):
+        extract_document(codecs.BOM_UTF8 + b"\xff", "txt")
+
+
+def test_empty_and_whitespace_only_txt_are_rejected():
+    with pytest.raises(DocumentValidationError, match="不能为空"):
+        extract_document(b"", "txt")
+    with pytest.raises(EmptyTextFileError, match="为空或只包含空白"):
+        extract_document(" \t\r\n\r ".encode("utf-8"), "txt")
+
+
+def test_txt_character_limit_and_control_characters_are_enforced():
+    with pytest.raises(TextLengthError, match="处理长度限制"):
+        extract_document(b"a" * (MAX_TEXT_CHARACTERS + 1), "txt")
+    with pytest.raises(TextControlCharacterError, match="控制字符"):
+        extract_document(b"clause\x01text", "txt")
+
+
+def test_txt_parser_rejects_non_text_file_signatures():
+    with pytest.raises(DocumentValidationError, match="不一致"):
+        extract_document(b"%PDF-1.4", "txt")
 
 
 def test_empty_docx_input_is_rejected():
@@ -113,8 +175,6 @@ def test_damaged_docx_is_rejected():
 
 def test_unsupported_type_is_rejected():
     with pytest.raises(UnsupportedDocumentTypeError):
-        extract_document(b"%PDF-1.4", "txt")
-    with pytest.raises(UnsupportedDocumentTypeError):
         extract_document(b"\xd0\xcf\x11\xe0", "doc")
 
 
@@ -126,6 +186,8 @@ def test_declared_type_must_match_content():
         extract_document(pdf, "docx")
     with pytest.raises(DocumentValidationError, match="不一致"):
         extract_document(docx, "pdf")
+    with pytest.raises(DocumentValidationError, match="不一致"):
+        extract_document(_pdf_pages(["not text"]), "txt")
 
 
 def test_non_bytes_input_is_rejected():
@@ -143,6 +205,7 @@ def test_result_exposes_the_agreed_fields():
         "file_type",
         "page_count",
         "paragraph_count",
+        "source_encoding",
     }
     assert isinstance(result.text, str)
     assert result.file_type == "pdf"

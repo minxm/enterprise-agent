@@ -5,6 +5,8 @@ This module does not fetch files, talk to storage, or build embeddings.
 
 from __future__ import annotations
 
+import codecs
+import unicodedata
 import zipfile
 from dataclasses import dataclass
 from io import BytesIO
@@ -20,7 +22,9 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
+MAX_TEXT_CHARACTERS = 100_000
 _PDF_MAGIC = b"%PDF"
+_DOC_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _DOCX_ENTRY = "word/document.xml"
 
 
@@ -40,12 +44,29 @@ class NoExtractableTextError(RuntimeError):
     """The file opened, but it contains no text. OCR is intentionally not used."""
 
 
+class TextEncodingError(DocumentParseError):
+    """TXT bytes do not decode strictly as UTF-8 or GB18030."""
+
+
+class TextLengthError(DocumentValidationError):
+    """Decoded TXT exceeds the processing character limit."""
+
+
+class EmptyTextFileError(NoExtractableTextError):
+    """TXT contains no usable non-whitespace text."""
+
+
+class TextControlCharacterError(DocumentValidationError):
+    """TXT contains control characters that are not valid text layout."""
+
+
 @dataclass(frozen=True)
 class DocumentExtractionResult:
     text: str
     file_type: str
     page_count: int | None
     paragraph_count: int | None
+    source_encoding: str | None = None
 
 
 def extract_document(content: bytes, file_type: str) -> DocumentExtractionResult:
@@ -54,6 +75,8 @@ def extract_document(content: bytes, file_type: str) -> DocumentExtractionResult
     if normalized == "pdf":
         _require_pdf(content)
         return _extract_pdf(content)
+    if normalized == "txt":
+        return _extract_txt(content)
     _require_docx(content)
     return _extract_docx(content)
 
@@ -62,8 +85,8 @@ def _normalize_file_type(file_type: str) -> str:
     if not isinstance(file_type, str):
         raise DocumentValidationError("file_type 必须是字符串")
     normalized = file_type.strip().lower()
-    if normalized not in {"pdf", "docx"}:
-        raise UnsupportedDocumentTypeError("仅支持 pdf 和 docx")
+    if normalized not in {"pdf", "docx", "txt"}:
+        raise UnsupportedDocumentTypeError("仅支持 pdf、docx 和 txt")
     return normalized
 
 
@@ -124,6 +147,52 @@ def _extract_pdf(content: bytes) -> DocumentExtractionResult:
         file_type="pdf",
         page_count=page_count,
         paragraph_count=None,
+    )
+
+
+def _extract_txt(content: bytes) -> DocumentExtractionResult:
+    if content.startswith(_PDF_MAGIC) or content.startswith(_DOC_MAGIC) or content.startswith(b"PK"):
+        raise DocumentValidationError("文件内容与声明的类型不一致")
+    if b"\x00" in content:
+        raise TextControlCharacterError("TXT 文件包含不支持的控制字符")
+
+    if content.startswith(codecs.BOM_UTF8):
+        source_encoding = "utf-8-sig"
+        try:
+            text = content.decode("utf-8-sig", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise TextEncodingError("TXT 编码无法识别") from exc
+    else:
+        try:
+            text = content.decode("utf-8", errors="strict")
+            source_encoding = "utf-8"
+        except UnicodeDecodeError:
+            try:
+                text = content.decode("gb18030", errors="strict")
+                source_encoding = "gb18030"
+            except UnicodeDecodeError as exc:
+                raise TextEncodingError("TXT 编码无法识别") from exc
+
+    if any(_unsupported_text_control(character) for character in text):
+        raise TextControlCharacterError("TXT 文件包含不支持的控制字符")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > MAX_TEXT_CHARACTERS:
+        raise TextLengthError("TXT 文本超过处理长度限制")
+    if not text.strip():
+        raise EmptyTextFileError("TXT 文件为空或只包含空白字符")
+    return DocumentExtractionResult(
+        text=text,
+        file_type="txt",
+        page_count=None,
+        paragraph_count=None,
+        source_encoding=source_encoding,
+    )
+
+
+def _unsupported_text_control(character: str) -> bool:
+    return (
+        unicodedata.category(character) == "Cc"
+        and character not in {"\t", "\n", "\r", "\f"}
     )
 
 

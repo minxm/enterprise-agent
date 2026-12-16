@@ -5,6 +5,7 @@ import org.springframework.http.HttpStatus;
 import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -16,7 +17,9 @@ final class FileTypes {
     static final String PDF = "application/pdf";
     static final String DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     static final String DOC = "application/msword";
-    static final String TXT = "text/plain; charset=UTF-8";
+    static final String TXT = "text/plain";
+    private static final Charset GB18030 = Charset.forName("GB18030");
+    private static final byte[] UTF8_BOM = new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
 
     private FileTypes() {
     }
@@ -30,7 +33,7 @@ final class FileTypes {
             case "pdf" -> require(isPdf(content), "pdf", PDF);
             case "docx" -> require(isDocx(content), "docx", DOCX);
             case "doc" -> require(isDoc(content), "doc", DOC);
-            case "txt" -> require(isText(content), "txt", TXT);
+            case "txt" -> detectText(content);
             default -> throw unsupported();
         };
     }
@@ -53,6 +56,15 @@ final class FileTypes {
             throw unsupported();
         }
         return new Detected(extension, mediaType);
+    }
+
+    private static Detected detectText(byte[] content) {
+        if (!isText(content)) {
+            throw new FileException(
+                    HttpStatus.BAD_REQUEST,
+                    "TXT 内容无效，请使用 UTF-8、UTF-8 BOM 或 GB18030 编码的文本文件");
+        }
+        return new Detected("txt", TXT);
     }
 
     private static boolean isPdf(byte[] content) {
@@ -89,7 +101,10 @@ final class FileTypes {
     }
 
     private static boolean isText(byte[] content) {
-        if (isPdf(content) || isDoc(content) || startsWith(content, new byte[] {'P', 'K'})) {
+        if (content.length == 0
+                || isPdf(content)
+                || isDoc(content)
+                || startsWith(content, new byte[] {'P', 'K'})) {
             return false;
         }
         for (byte value : content) {
@@ -97,15 +112,35 @@ final class FileTypes {
                 return false;
             }
         }
+        String decoded = decode(content, StandardCharsets.UTF_8);
+        if (startsWith(content, UTF8_BOM)) {
+            return decoded != null && hasOnlyTextControls(decoded);
+        }
+        if (decoded == null) {
+            decoded = decode(content, GB18030);
+        }
+        return decoded != null && hasOnlyTextControls(decoded);
+    }
+
+    private static String decode(byte[] content, Charset charset) {
         try {
-            StandardCharsets.UTF_8.newDecoder()
+            return charset.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(content));
-            return true;
+                    .decode(ByteBuffer.wrap(content))
+                    .toString();
         } catch (CharacterCodingException exception) {
-            return false;
+            return null;
         }
+    }
+
+    private static boolean hasOnlyTextControls(String text) {
+        return text.codePoints().noneMatch(codePoint ->
+                (Character.isISOControl(codePoint)
+                        && codePoint != '\t'
+                        && codePoint != '\n'
+                        && codePoint != '\r'
+                        && codePoint != '\f'));
     }
 
     private static boolean startsWith(byte[] content, byte[] prefix) {

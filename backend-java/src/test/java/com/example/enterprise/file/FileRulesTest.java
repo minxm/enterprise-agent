@@ -2,6 +2,7 @@ package com.example.enterprise.file;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.UUID;
@@ -22,6 +23,33 @@ class FileRulesTest {
         assertEquals("docx", FileTypes.detect("clause.docx", docx()).extension());
         assertEquals("doc", FileTypes.detect("clause.doc", ole()).extension());
         assertEquals("txt", FileTypes.detect("note.txt", "条款\n".getBytes(StandardCharsets.UTF_8)).extension());
+    }
+
+    @Test
+    void acceptsUtf8BomAndGb18030Text() {
+        byte[] utf8Bom = new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+        byte[] utf8Body = "合同条款。\r\n".getBytes(StandardCharsets.UTF_8);
+        byte[] bomText = new byte[utf8Bom.length + utf8Body.length];
+        System.arraycopy(utf8Bom, 0, bomText, 0, utf8Bom.length);
+        System.arraycopy(utf8Body, 0, bomText, utf8Bom.length, utf8Body.length);
+
+        assertEquals("txt", FileTypes.detect("bom.txt", bomText).extension());
+        assertEquals(
+                "txt",
+                FileTypes.detect("legacy.txt", "中文条款\r".getBytes(Charset.forName("GB18030"))).extension());
+    }
+
+    @Test
+    void rejectsEmptyAndUndecodableText() {
+        assertThrows(FileException.class, () -> FileTypes.detect("empty.txt", new byte[0]));
+        FileException invalid = assertThrows(
+                FileException.class,
+                () -> FileTypes.detect("invalid.txt", new byte[] {(byte) 0xFF, (byte) 0xFF}));
+        assertEquals(
+                "TXT 内容无效，请使用 UTF-8、UTF-8 BOM 或 GB18030 编码的文本文件",
+                invalid.getMessage());
+        assertThrows(FileException.class, () -> FileTypes.detect(
+                "invalid-bom.txt", new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF, (byte) 0xFF}));
     }
 
     @Test

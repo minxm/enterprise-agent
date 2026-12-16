@@ -77,7 +77,7 @@ def _payload(response: httpx.Response, file_id: UUID, contract_id: UUID) -> File
         returned_file != file_id
         or returned_contract != contract_id
         or checksum != actual
-        or extension not in {"pdf", "docx"}
+        or extension not in {"pdf", "docx", "txt"}
         or not filename
         or not content
     ):

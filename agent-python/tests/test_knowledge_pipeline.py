@@ -1,6 +1,6 @@
 """Knowledge ingestion pipeline without a database.
 
-PDF and DOCX bytes go through the real extract_document and chunk_text
+PDF, DOCX, and TXT bytes go through the real extract_document and chunk_text
 functions. The job store, the document writer, and the embedding writer are
 in-memory stand-ins, so these tests do not prove a pgvector row exists.
 """
@@ -71,6 +71,8 @@ class RecordingIngest:
             "checksum": checksum,
             "chunks": chunks,
             "text": extracted.text,
+            "file_type": extracted.file_type,
+            "source_encoding": extracted.source_encoding,
             "replacements": 0 if previous is None else int(previous["replacements"]) + (0 if reused else 1),
         }
         self.calls += 1
@@ -162,6 +164,42 @@ def test_docx_is_parsed_chunked_and_recorded_once():
     assert vectors.committed == [job.document_id]
 
 
+def test_txt_is_parsed_chunked_and_embedded_with_its_source_encoding():
+    content = "甲方应付款，金额为人民币 1,000 元。\r\n乙方承担保密义务。".encode("gb18030")
+    payload = _payload(content, "txt")
+    pipeline, ingest, vectors, _jobs = _pipeline(payload)
+
+    job = pipeline.run_payload(payload)
+
+    assert job is not None and job.status == "ready"
+    stored = ingest.rows[(payload.tenant_id, payload.file_id)]
+    assert stored["file_type"] == "txt"
+    assert stored["source_encoding"] == "gb18030"
+    assert "甲方应付款" in stored["text"]
+    assert stored["chunks"]
+    assert vectors.committed == [job.document_id]
+
+
+def test_empty_or_oversized_txt_reports_a_specific_ingestion_error():
+    empty = _payload(b" \r\n\t ", "txt")
+    pipeline, ingest, vectors, _jobs = _pipeline(empty)
+
+    empty_job = pipeline.run_payload(empty)
+
+    assert empty_job is not None and empty_job.status == "failed"
+    assert empty_job.error == "TXT 文件为空或只包含空白字符"
+    assert ingest.calls == 0
+    assert vectors.committed == []
+
+    oversized = _payload(b"a" * 100_001, "txt")
+    oversized_job = pipeline.run_payload(oversized)
+
+    assert oversized_job is not None and oversized_job.status == "failed"
+    assert oversized_job.error == "TXT 文本超过处理长度限制"
+    assert ingest.calls == 0
+    assert vectors.committed == []
+
+
 def test_empty_file_fails_before_ingest():
     payload = _payload(b"", "pdf")
     pipeline, ingest, vectors, _jobs = _pipeline(payload)
@@ -177,8 +215,8 @@ def test_empty_file_fails_before_ingest():
     assert vectors.committed == []
 
 
-def test_unsupported_type_fails_before_ingest():
-    payload = _payload(b"not a document", "txt")
+def test_invalid_txt_encoding_fails_before_ingest():
+    payload = _payload(b"\xff\xff\x81", "txt")
     pipeline, ingest, vectors, _jobs = _pipeline(payload)
 
     job = pipeline.run_payload(payload)
@@ -186,7 +224,7 @@ def test_unsupported_type_fails_before_ingest():
     assert job is not None
     assert job.status == "failed"
     assert job.stage == "parse"
-    assert job.error == "文档解析失败"
+    assert job.error == "TXT 编码无法识别，请另存为 UTF-8 或 GB18030 后重试"
     assert ingest.calls == 0
     assert vectors.committed == []
 
@@ -393,6 +431,25 @@ def test_migration_does_not_reference_the_business_schema_or_vectors():
     assert "force row level security" in sql
 
 
+def test_txt_migration_is_new_version_and_records_supported_encoding():
+    from app.persistence.migrate import _migration_files
+
+    migrations = _migration_files(Path(__file__).resolve().parents[1] / "migrations")
+    version, name, path = migrations[-1]
+    sql = path.read_text(encoding="utf-8").lower()
+    legacy_sql = next(
+        migration_path
+        for _, _, migration_path in migrations
+        if migration_path.name == "001_knowledge.sql"
+    ).read_text(encoding="utf-8").lower()
+
+    assert (version, name, path.name) == ("009", "txt_knowledge_document", "009_txt_knowledge_document.sql")
+    assert "file_type in ('pdf', 'docx', 'txt')" in sql
+    assert "source_encoding" in sql
+    assert "file_type in ('pdf', 'docx')" in legacy_sql
+    assert "gb18030" in sql and "utf-8-sig" in sql
+
+
 def test_file_client_sends_only_the_token_and_ticket(monkeypatch: pytest.MonkeyPatch):
     tenant_id = uuid4()
     file_id = uuid4()
@@ -429,6 +486,40 @@ def test_file_client_sends_only_the_token_and_ticket(monkeypatch: pytest.MonkeyP
     assert "tenant" not in str(captured["url"])
     assert payload.tenant_id == tenant_id
     assert payload.filename == "合同.pdf"
+    assert payload.checksum == checksum
+
+
+def test_file_client_accepts_txt_and_preserves_original_bytes(monkeypatch: pytest.MonkeyPatch):
+    tenant_id = uuid4()
+    file_id = uuid4()
+    contract_id = uuid4()
+    content = "GB18030 合同条款".encode("gb18030")
+    checksum = hashlib.sha256(content).hexdigest()
+
+    def fake_get(url: str, headers: dict[str, str], timeout: float) -> httpx.Response:
+        del headers, timeout
+        return httpx.Response(
+            200,
+            headers={
+                "x-file-tenant": str(tenant_id),
+                "x-file-id": str(file_id),
+                "x-contract-id": str(contract_id),
+                "x-file-checksum": checksum,
+                "x-file-extension": "txt",
+                "x-file-name": "%E5%90%88%E5%90%8C.txt",
+            },
+            content=content,
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+
+    payload = JavaFileClient("http://java.internal", "internal-token").fetch(
+        "ticket-value-0123456789", file_id, contract_id
+    )
+
+    assert payload.extension == "txt"
+    assert payload.content == content
     assert payload.checksum == checksum
 
 
@@ -604,15 +695,17 @@ def ingestion_db():
         pool.close()
 
 
-def test_pdf_and_docx_are_stored_in_pgvector_once(ingestion_db):
+def test_pdf_docx_and_txt_are_stored_in_pgvector_once(ingestion_db):
     from app.knowledge.ingest import KnowledgeIngestionService
     from app.knowledge.ingestion_job import SqlIngestionJobStore
     from app.knowledge.vectorization import VectorizationService
+    from app.agents.contract_review.text import SqlContractText, build_review
     from app.persistence.postgres import tenant_transaction
     from test_vectorization import FakeEmbeddingClient
 
     pdf = _payload(_pdf_pages(["Payment term is clause three."]), "pdf")
     docx = _payload(_docx(paragraphs=["Confidentiality lasts two years."]), "docx", tenant_id=pdf.tenant_id)
+    txt = _payload("付款条款约定人民币 1,000 元。\r\n乙方承担保密义务。".encode("gb18030"), "txt", tenant_id=pdf.tenant_id)
     client = FakeEmbeddingClient(seed=0.2)
     pipeline = KnowledgePipeline(
         files=RecordingFiles(),
@@ -623,9 +716,27 @@ def test_pdf_and_docx_are_stored_in_pgvector_once(ingestion_db):
     try:
         pdf_job = pipeline.run_payload(pdf)
         docx_job = pipeline.run_payload(docx)
+        txt_job = pipeline.run_payload(txt)
         again = pipeline.run_payload(pdf)
         pdf_rows = _stored(ingestion_db.pool, pdf, tenant_transaction)
         docx_rows = _stored(ingestion_db.pool, docx, tenant_transaction)
+        txt_rows = _stored(ingestion_db.pool, txt, tenant_transaction)
+        txt_foreign_rows = _stored(
+            ingestion_db.pool,
+            replace(txt, tenant_id=uuid4()),
+            tenant_transaction,
+        )
+        text_reader = SqlContractText(ingestion_db.pool)
+        review_task = {"tenant_id": str(txt.tenant_id), "file_id": str(txt.file_id)}
+        stored_txt_chunks = text_reader.load_chunks(review_task)
+        foreign_txt_chunks = text_reader.load_chunks({"tenant_id": str(uuid4()), "file_id": str(txt.file_id)})
+        keyword_review = build_review(
+            review_task,
+            [
+                (chunk.document_id, chunk.checksum, chunk.chunk_index, chunk.content)
+                for chunk in stored_txt_chunks
+            ],
+        )
 
         assert pdf_job is not None and pdf_job.status == "ready" and pdf_job.document_id is not None
         assert docx_job is not None and docx_job.status == "ready"
@@ -638,10 +749,21 @@ def test_pdf_and_docx_are_stored_in_pgvector_once(ingestion_db):
         assert docx_rows["documents"] == 1
         assert "Confidentiality" in docx_rows["text"]
         assert docx_rows["vectors"] == docx_rows["chunks"]
+        assert txt_job is not None and txt_job.status == "ready"
+        assert txt_rows["file_type"] == "txt"
+        assert txt_rows["source_encoding"] == "gb18030"
+        assert "付款条款" in txt_rows["text"]
+        assert txt_rows["vectors"] == txt_rows["chunks"]
+        assert txt_foreign_rows["documents"] == 0
+        assert [chunk.chunk_index for chunk in stored_txt_chunks] == list(range(txt_rows["chunks"]))
+        assert all(chunk.chunk_id and chunk.content in txt_rows["text"] for chunk in stored_txt_chunks)
+        assert foreign_txt_chunks == []
+        assert {finding["code"] for finding in keyword_review["findings"]} >= {"payment_term"}
         assert client.inputs
     finally:
         _cleanup(ingestion_db.pool, pdf, tenant_transaction)
         _cleanup(ingestion_db.pool, docx, tenant_transaction)
+        _cleanup(ingestion_db.pool, txt, tenant_transaction)
 
 
 def test_vector_update_failure_rolls_back_and_retry_keeps_one_document(ingestion_db):
@@ -688,7 +810,7 @@ def _stored(pool: object, payload: FilePayload, tenant_transaction: object) -> d
     with tenant_transaction(pool, str(payload.tenant_id)) as connection:
         document = connection.execute(
             """
-            select id
+            select id, file_type, source_encoding
             from agent.knowledge_document
             where tenant_id = %s and file_id = %s
             """,
@@ -698,21 +820,24 @@ def _stored(pool: object, payload: FilePayload, tenant_transaction: object) -> d
             return {"documents": 0, "chunks": 0, "vectors": 0, "vector_width": 0, "text": "", "document_id": None}
         rows = connection.execute(
             """
-            select content, embedding::text
+            select chunk_index, content, embedding::text
             from agent.knowledge_chunk
             where tenant_id = %s and document_id = %s
             order by chunk_index
             """,
             (payload.tenant_id, document[0]),
         ).fetchall()
-    widths = [len(row[1].strip()[1:-1].split(",")) for row in rows if row[1]]
+    widths = [len(row[2].strip()[1:-1].split(",")) for row in rows if row[2]]
     return {
         "documents": 1,
         "chunks": len(rows),
-        "vectors": sum(1 for row in rows if row[1]),
+        "vectors": sum(1 for row in rows if row[2]),
         "vector_width": widths[0] if widths else 0,
-        "text": " ".join(row[0] for row in rows),
+        "text": " ".join(row[1] for row in rows),
         "document_id": document[0],
+        "file_type": document[1],
+        "source_encoding": document[2],
+        "chunk_indexes": [row[0] for row in rows],
     }
 
 

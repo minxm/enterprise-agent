@@ -10,9 +10,32 @@ import {
   reviewResultNote,
   reviewStartBody,
   reviewWorkbenchPath,
+  supportsKnowledge,
 } from './review';
 
 describe('contract review entry', () => {
+  it('allows TXT for knowledge ingestion and review while keeping DOC unsupported', () => {
+    expect(supportsKnowledge('txt')).toBe(true);
+    expect(supportsKnowledge('TXT')).toBe(true);
+    expect(supportsKnowledge('doc')).toBe(false);
+    expect(
+      canStartReview({
+        contractStatus: 'draft',
+        knowledgeStatus: 'ready',
+        hasPendingApproval: false,
+        extension: 'txt',
+      }).allowed,
+    ).toBe(true);
+    expect(
+      canStartReview({
+        contractStatus: 'draft',
+        knowledgeStatus: 'ready',
+        hasPendingApproval: false,
+        extension: 'doc',
+      }).reason,
+    ).toContain('PDF、DOCX 或 TXT');
+  });
+
   it('sends only the version id when starting a review', () => {
     expect(reviewStartBody('version-1')).toEqual({ versionId: 'version-1' });
     expect(Object.keys(reviewStartBody('version-1'))).toEqual(['versionId']);
