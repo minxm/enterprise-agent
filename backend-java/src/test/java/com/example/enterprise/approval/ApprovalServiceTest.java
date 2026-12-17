@@ -80,6 +80,40 @@ class ApprovalServiceTest {
     }
 
     @Test
+    void storedReviewKeepsBatchDiagnosticsAndOlderSummaries() {
+        MemoryStore store = memory();
+        UUID fileId = UUID.randomUUID();
+        UUID versionId = UUID.randomUUID();
+        UUID olderContract = UUID.randomUUID();
+        store.contracts.put(olderContract, "draft");
+        store.contractTenants.put(olderContract, tenant);
+        ApprovalService service = new ApprovalService(store, new ImmediateTransactions(), (user, contractId, boundFile) -> {
+            if (!fileId.equals(boundFile)) {
+                throw new ApprovalException(HttpStatus.CONFLICT, "知识入库尚未完成");
+            }
+        });
+        ApprovalViews.ApprovalView created = service.createBound(user(submitter, tenant), contract, fileId, versionId);
+        String review = "{\"source\":\"ingested_document\",\"contractId\":\"" + contract
+                + "\",\"fileId\":\"" + fileId + "\",\"versionId\":\"" + versionId
+                + "\",\"method\":\"keyword_fallback\",\"modelReviewStatus\":\"failed\","
+                + "\"modelBatchSummary\":{\"total\":2,\"succeeded\":1,\"failed\":1,\"batches\":["
+                + "{\"batch_index\":1,\"status\":\"success\",\"parsed_risk_count\":3,\"verified_risk_count\":0,\"rejected_risk_count\":3,\"structure_retry_count\":0,\"reject_reasons\":{\"chunk_not_found\":1,\"chunk_index_mismatch\":0,\"excerpt_not_contiguous\":2,\"other\":0}},"
+                + "{\"batch_index\":2,\"status\":\"failed\",\"parsed_risk_count\":null,\"verified_risk_count\":null,\"rejected_risk_count\":null,\"structure_retry_count\":1,\"reject_reasons\":null}"
+                + "]}}";
+        service.recordExecutionStarted(user(submitter, tenant), created.approvalId());
+        service.recordReviewEvent(user(submitter, tenant), created.approvalId(), "event: review_ready\ndata: " + review + "\n\n");
+        assertEquals(review, service.get(user(submitter, tenant), created.approvalId()).reviewResult());
+
+        ApprovalViews.ApprovalView older = service.createBound(user(submitter, tenant), olderContract, fileId, versionId);
+        String olderReview = "{\"source\":\"ingested_document\",\"contractId\":\"" + olderContract
+                + "\",\"fileId\":\"" + fileId + "\",\"versionId\":\"" + versionId
+                + "\",\"method\":\"model_structured\",\"modelReviewStatus\":\"complete\","
+                + "\"modelBatchSummary\":{\"total\":1,\"succeeded\":1,\"failed\":0}}";
+        service.recordReviewEvent(user(submitter, tenant), older.approvalId(), "event: review_ready\ndata: " + olderReview + "\n\n");
+        assertEquals(olderReview, service.get(user(submitter, tenant), older.approvalId()).reviewResult());
+    }
+
+    @Test
     void agentExecutionMarkersAreSavedPerApprovalAndDoNotChangeApprovalStatus() {
         MemoryStore store = memory();
         ApprovalService service = service(store);

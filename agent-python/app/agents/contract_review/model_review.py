@@ -32,7 +32,7 @@ _UNVERIFIED = "风险说明超出合同原文，未采信摘录之外的法律�
 class ModelOutputError(Exception):
     """The model response cannot be stored. The reason is a short code, never the body."""
 
-    def __init__(self, reason: str = "invalid", *, batch_summary: dict[str, int] | None = None) -> None:
+    def __init__(self, reason: str = "invalid", *, batch_summary: dict[str, Any] | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
         self.batch_summary = batch_summary
@@ -212,12 +212,12 @@ def review_with_model(task: dict[str, Any], reader: object, chat: object | None,
 
 
 def _failed_model_fallback(
-    task: dict[str, Any], reader: object, *, batch_summary: dict[str, int] | None = None
+    task: dict[str, Any], reader: object, *, batch_summary: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     review = keyword_fallback(task, reader)
     review["modelReviewStatus"] = "failed"
     if batch_summary is not None:
-        review["modelBatchSummary"] = dict(batch_summary)
+        review["modelBatchSummary"] = _copy_batch_summary(batch_summary)
     return review
 
 
@@ -258,6 +258,7 @@ def compose_model_review(
     failed_batches = 0
     verified_excerpts = 0
     rejected_excerpts = 0
+    batch_rows: list[dict[str, Any]] = []
     for index, batch in enumerate(batches, start=1):
         retries = 0
         parsed: list[ModelRiskIn] | None = None
@@ -294,6 +295,7 @@ def compose_model_review(
 
         if parsed is None:
             failed_batches += 1
+            batch_rows.append(_failed_batch_diagnostic(index, retries))
             logger.warning(
                 "合同模型批次 index=%s total=%s retries=%s status=failed error=%s fields=%s risks=unavailable excerpt_verified=0 excerpt_rejected=0",
                 index,
@@ -307,10 +309,12 @@ def compose_model_review(
         succeeded_batches += 1
         verified_in_batch = 0
         rejected_in_batch = 0
+        reject_reasons = _empty_reject_reasons()
         for risk in parsed:
             item = _ground_risk(risk, batch, contract_id, file_id, version_id)
             if item is None:
                 rejected_in_batch += 1
+                reject_reasons[_persist_reject_reason(_reject_reason(risk, batch))] += 1
                 continue
             verified_in_batch += 1
             key = (item["chunk_id"], item["chunk_index"], item["original_text"])
@@ -320,6 +324,16 @@ def compose_model_review(
             accepted.append(item)
         verified_excerpts += verified_in_batch
         rejected_excerpts += rejected_in_batch
+        batch_rows.append(
+            _success_batch_diagnostic(
+                index,
+                parsed_count=len(parsed),
+                verified_count=verified_in_batch,
+                rejected_count=rejected_in_batch,
+                retries=retries,
+                reject_reasons=reject_reasons,
+            )
+        )
         logger.info(
             "合同模型批次 index=%s total=%s retries=%s status=success risks=%s excerpt_verified=%s excerpt_rejected=%s",
             index,
@@ -330,11 +344,7 @@ def compose_model_review(
             rejected_in_batch,
         )
 
-    batch_summary = {
-        "total": len(batches),
-        "succeeded": succeeded_batches,
-        "failed": failed_batches,
-    }
+    batch_summary = _batch_summary(len(batches), succeeded_batches, failed_batches, batch_rows)
     if not accepted:
         raise ModelOutputError("no_verified", batch_summary=batch_summary)
     status = "partial" if failed_batches else "complete"
@@ -433,6 +443,88 @@ def _load_json_object(raw: str) -> dict[str, object]:
     raise ModelOutputError("invalid_json")
 
 
+def _batch_summary(
+    total: int,
+    succeeded: int,
+    failed: int,
+    batches: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return _copy_batch_summary(
+        {"total": total, "succeeded": succeeded, "failed": failed, "batches": batches}
+    )
+
+
+def _copy_batch_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    copied: dict[str, Any] = {
+        "total": summary["total"],
+        "succeeded": summary["succeeded"],
+        "failed": summary["failed"],
+    }
+    batches = summary.get("batches")
+    if isinstance(batches, list):
+        copied["batches"] = [_copy_batch_row(row) for row in batches]
+    return copied
+
+
+def _copy_batch_row(row: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(row)
+    reasons = row.get("reject_reasons")
+    copied["reject_reasons"] = None if reasons is None else dict(reasons)
+    return copied
+
+
+def _failed_batch_diagnostic(index: int, retries: int) -> dict[str, Any]:
+    return {
+        "batch_index": index,
+        "status": "failed",
+        "parsed_risk_count": None,
+        "verified_risk_count": None,
+        "rejected_risk_count": None,
+        "structure_retry_count": retries,
+        "reject_reasons": None,
+    }
+
+
+def _success_batch_diagnostic(
+    index: int,
+    *,
+    parsed_count: int,
+    verified_count: int,
+    rejected_count: int,
+    retries: int,
+    reject_reasons: dict[str, int],
+) -> dict[str, Any]:
+    return {
+        "batch_index": index,
+        "status": "success",
+        "parsed_risk_count": parsed_count,
+        "verified_risk_count": verified_count,
+        "rejected_risk_count": rejected_count,
+        "structure_retry_count": retries,
+        "reject_reasons": dict(reject_reasons),
+    }
+
+
+def _empty_reject_reasons() -> dict[str, int]:
+    return {
+        "chunk_not_found": 0,
+        "chunk_index_mismatch": 0,
+        "excerpt_not_contiguous": 0,
+        "other": 0,
+    }
+
+
+_REJECT_REASON_FIELDS = {
+    "chunk": "chunk_not_found",
+    "index": "chunk_index_mismatch",
+    "excerpt": "excerpt_not_contiguous",
+}
+
+
+def _persist_reject_reason(code: str) -> str:
+    return _REJECT_REASON_FIELDS.get(code, "other")
+
+
 def _reject_reason(risk: ModelRiskIn, batch: list[ContractChunk]) -> str:
     if risk.evidence_status not in {"", "verified_contract_text"}:
         return "status"
@@ -514,7 +606,7 @@ def _envelope(
     version_id: str,
     *,
     review_status: str,
-    batch_summary: dict[str, int],
+    batch_summary: dict[str, Any],
 ) -> dict[str, Any]:
     keyword = build_review(
         task,
@@ -533,7 +625,7 @@ def _envelope(
         "source": "ingested_document",
         "method": "model_structured_partial" if review_status == "partial" else "model_structured",
         "modelReviewStatus": review_status,
-        "modelBatchSummary": dict(batch_summary),
+        "modelBatchSummary": _copy_batch_summary(batch_summary),
         "chunkCount": len(chunks),
         "excerpts": [{"chunkIndex": risk["chunk_index"], "text": risk["original_text"][:500]} for risk in risks],
         "findings": findings,

@@ -149,8 +149,94 @@ describe('approval page rules', () => {
     expect(partial?.method).toBe('model_structured_partial');
     expect(partial?.modelReviewStatus).toBe('partial');
     expect(partial?.modelBatchSummary).toEqual({ total: 3, succeeded: 2, failed: 1 });
+    expect(partial?.modelBatchSummary?.batches).toBeUndefined();
     expect(partial?.risks).toHaveLength(1);
     expect(partial?.risks[0].originalText).toBe('Payment term is clause three.');
+    const diagnosed = storedReview(
+      JSON.stringify({
+        ...base,
+        method: 'keyword_fallback',
+        modelReviewStatus: 'failed',
+        modelBatchSummary: {
+          total: 2,
+          succeeded: 1,
+          failed: 1,
+          batches: [
+            {
+              batch_index: 1,
+              status: 'success',
+              parsed_risk_count: 3,
+              verified_risk_count: 0,
+              rejected_risk_count: 3,
+              structure_retry_count: 0,
+              reject_reasons: {
+                chunk_not_found: 1,
+                chunk_index_mismatch: 1,
+                excerpt_not_contiguous: 1,
+                other: 0,
+              },
+            },
+            {
+              batch_index: 2,
+              status: 'failed',
+              parsed_risk_count: null,
+              verified_risk_count: null,
+              rejected_risk_count: null,
+              structure_retry_count: 1,
+              reject_reasons: null,
+            },
+          ],
+        },
+        risks: [{ risk_level: 'high', evidence_status: 'verified_contract_text', original_text: 'should-not-render' }],
+      }),
+    );
+    expect(diagnosed?.method).toBe('keyword_fallback');
+    expect(diagnosed?.risks).toEqual([]);
+    expect(diagnosed?.modelBatchSummary).toEqual({
+      total: 2,
+      succeeded: 1,
+      failed: 1,
+      batches: [
+        {
+          batch_index: 1,
+          status: 'success',
+          parsed_risk_count: 3,
+          verified_risk_count: 0,
+          rejected_risk_count: 3,
+          structure_retry_count: 0,
+          reject_reasons: {
+            chunk_not_found: 1,
+            chunk_index_mismatch: 1,
+            excerpt_not_contiguous: 1,
+            other: 0,
+          },
+        },
+        {
+          batch_index: 2,
+          status: 'failed',
+          parsed_risk_count: null,
+          verified_risk_count: null,
+          rejected_risk_count: null,
+          structure_retry_count: 1,
+          reject_reasons: null,
+        },
+      ],
+    });
+    const malformed = storedReview(
+      JSON.stringify({
+        ...base,
+        method: 'model_structured_partial',
+        modelReviewStatus: 'partial',
+        modelBatchSummary: {
+          total: 1,
+          succeeded: 1,
+          failed: 0,
+          batches: [{ batch_index: 1, status: 'failed', parsed_risk_count: 0, verified_risk_count: 0, rejected_risk_count: 0, structure_retry_count: 0, reject_reasons: null }],
+        },
+      }),
+    );
+    expect(malformed?.modelBatchSummary).toEqual({ total: 1, succeeded: 1, failed: 0 });
+    expect(malformed?.risks).toEqual([]);
     const legacy = storedReview(JSON.stringify(base));
     expect(legacy?.method).toBeUndefined();
     expect(legacy?.risks).toEqual([]);

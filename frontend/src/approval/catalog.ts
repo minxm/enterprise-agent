@@ -97,10 +97,28 @@ export interface ModelRisk {
 export type ReviewMethod = 'model_structured' | 'model_structured_partial' | 'keyword_fallback';
 export type ModelReviewStatus = 'complete' | 'partial' | 'failed';
 
+export interface ModelBatchRejectReasons {
+  chunk_not_found: number;
+  chunk_index_mismatch: number;
+  excerpt_not_contiguous: number;
+  other: number;
+}
+
+export interface ModelBatchDiagnostic {
+  batch_index: number;
+  status: 'success' | 'failed';
+  parsed_risk_count: number | null;
+  verified_risk_count: number | null;
+  rejected_risk_count: number | null;
+  structure_retry_count: number;
+  reject_reasons: ModelBatchRejectReasons | null;
+}
+
 export interface ModelBatchSummary {
   total: number;
   succeeded: number;
   failed: number;
+  batches?: ModelBatchDiagnostic[];
 }
 
 export interface StoredReview {
@@ -318,7 +336,107 @@ function readModelBatchSummary(value: unknown): ModelBatchSummary | undefined {
   ) {
     return undefined;
   }
-  return { total, succeeded, failed };
+  const batches = readBatchDiagnostics(summary.batches, total);
+  return batches ? { total, succeeded, failed, batches } : { total, succeeded, failed };
+}
+
+const REJECT_REASON_KEYS = [
+  'chunk_not_found',
+  'chunk_index_mismatch',
+  'excerpt_not_contiguous',
+  'other',
+] as const;
+
+function readBatchDiagnostics(value: unknown, total: number): ModelBatchDiagnostic[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.length !== total) {
+    return undefined;
+  }
+  const batches: ModelBatchDiagnostic[] = [];
+  for (const item of value) {
+    const row = readBatchDiagnostic(item);
+    if (!row) {
+      return undefined;
+    }
+    batches.push(row);
+  }
+  return batches;
+}
+
+function readBatchDiagnostic(value: unknown): ModelBatchDiagnostic | undefined {
+  if (!value || typeof value !== 'object') {
+    return undefined;
+  }
+  const row = value as Record<string, unknown>;
+  if (typeof row.batch_index !== 'number' || !Number.isInteger(row.batch_index) || row.batch_index < 1) {
+    return undefined;
+  }
+  if (typeof row.structure_retry_count !== 'number' || !Number.isInteger(row.structure_retry_count) || row.structure_retry_count < 0) {
+    return undefined;
+  }
+  if (row.status === 'failed') {
+    if (row.parsed_risk_count !== null || row.verified_risk_count !== null || row.rejected_risk_count !== null || row.reject_reasons !== null) {
+      return undefined;
+    }
+    return {
+      batch_index: row.batch_index,
+      status: 'failed',
+      parsed_risk_count: null,
+      verified_risk_count: null,
+      rejected_risk_count: null,
+      structure_retry_count: row.structure_retry_count,
+      reject_reasons: null,
+    };
+  }
+  if (row.status !== 'success') {
+    return undefined;
+  }
+  const parsed = readRiskCount(row.parsed_risk_count);
+  const verified = readRiskCount(row.verified_risk_count);
+  const rejected = readRiskCount(row.rejected_risk_count);
+  if (parsed === undefined || verified === undefined || rejected === undefined || parsed !== verified + rejected) {
+    return undefined;
+  }
+  const rejectReasons = readRejectReasons(row.reject_reasons, rejected);
+  if (!rejectReasons) {
+    return undefined;
+  }
+  return {
+    batch_index: row.batch_index,
+    status: 'success',
+    parsed_risk_count: parsed,
+    verified_risk_count: verified,
+    rejected_risk_count: rejected,
+    structure_retry_count: row.structure_retry_count,
+    reject_reasons: rejectReasons,
+  };
+}
+
+function readRiskCount(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    return undefined;
+  }
+  return value;
+}
+
+function readRejectReasons(value: unknown, rejected: number): ModelBatchRejectReasons | undefined {
+  if (!value || typeof value !== 'object') {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const reasons = {} as ModelBatchRejectReasons;
+  let sum = 0;
+  for (const key of REJECT_REASON_KEYS) {
+    const count = readRiskCount(record[key]);
+    if (count === undefined) {
+      return undefined;
+    }
+    reasons[key] = count;
+    sum += count;
+  }
+  return sum === rejected ? reasons : undefined;
 }
 
 export function reviewFindings(reviewResult: string | null | undefined): ReviewFinding[] {
