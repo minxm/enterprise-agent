@@ -145,6 +145,7 @@ services:
       JAVA_BASE_URL: http://java:8080
       SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
       SILICONFLOW_BASE_URL: https://api.siliconflow.cn/v1
+      RERANKER_ENABLED: "true"
       CONTRACT_REVIEW_MODEL_ENABLED: "true"
     # Python 只在 Compose 网络内提供 /internal/v1。健康检查在容器内访问 127.0.0.1:8000，不映射宿主机端口。
     healthcheck:

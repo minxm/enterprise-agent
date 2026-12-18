@@ -1,4 +1,4 @@
-import { Alert, Button, Card, Descriptions, Select, Space, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Descriptions, Select, Skeleton, Space, Tag, Typography } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { fetchApproval, fetchPendingApprovals } from '../../api/approvals';
@@ -54,6 +54,8 @@ export default function ReviewsPage() {
   const [streamNote, setStreamNote] = useState<string>();
   const lock = useRef(createSubmitLock());
   const runningRef = useRef(false);
+  const detailRef = useRef<HTMLDivElement>(null);
+  const detailHeightRef = useRef(360);
 
   useEffect(() => {
     let cancelled = false;
@@ -86,6 +88,9 @@ export default function ReviewsPage() {
       setVersions([]);
       setApproval(undefined);
       return;
+    }
+    if (detailRef.current && detailRef.current.offsetHeight > 0) {
+      detailHeightRef.current = Math.max(detailRef.current.offsetHeight, 360);
     }
     setLoading(true);
     setPageError(undefined);
@@ -270,7 +275,7 @@ export default function ReviewsPage() {
       ) : null}
       <Card
         title="审核对象"
-        loading={contractsLoading || loading}
+        loading={contractsLoading}
         data-testid="review-selection"
         data-contract-id={contractId}
         data-version-id={versionId ?? ''}
@@ -286,65 +291,85 @@ export default function ReviewsPage() {
             disabled={running}
             options={contractOptions}
             onChange={chooseContract}
+            popupMatchSelectWidth={false}
+            className="review-select"
+            classNames={{ popup: { root: 'review-select-popup' } }}
           />
-          {contract ? (
-            <Descriptions column={1} bordered size="small">
-              <Descriptions.Item label="合同编号">{contract.contractNo}</Descriptions.Item>
-              <Descriptions.Item label="名称">{contract.title}</Descriptions.Item>
-              <Descriptions.Item label="合同标识">{contract.id}</Descriptions.Item>
-              <Descriptions.Item label="合同状态">
-                <Tag>
-                  {contractStatusLabel(contract.status)}（{contract.status}）
-                </Tag>
-              </Descriptions.Item>
-              <Descriptions.Item label="当前版本">
-                {current ? `${current.versionLabel} · ${current.filename} · ${current.versionId}` : '还没有当前版本'}
-              </Descriptions.Item>
-            </Descriptions>
-          ) : null}
-          <Select
-            data-testid="version-select"
-            placeholder="选择文件版本"
-            value={versionId}
-            disabled={running || versions.length === 0}
-            options={versions.map((item) => ({
-              value: item.versionId,
-              label: `${item.current ? '当前版本 · ' : ''}${item.versionLabel} · ${item.filename} · ${item.versionId}`,
-            }))}
-            onChange={chooseVersion}
-          />
-          {contract && versions.length === 0 && !loading ? (
-            <Alert type="warning" showIcon message="该合同还没有可审核的文件版本，请先在合同管理中创建版本。" />
-          ) : null}
-          <Typography.Text data-testid="knowledge-status">
-            知识入库：{knowledgeStatusLabel(knowledgeStatus)}
-            {knowledgeStatus ? `（${knowledgeStatus}）` : ''}
-          </Typography.Text>
-          {knowledgeError ? <Alert type="error" showIcon message={knowledgeError} /> : null}
-          {contract && versions.length > 0 && !gate.allowed ? (
-            <Alert
-              type="warning"
-              showIcon
-              message={gate.reason}
-              action={
-                gate.reason === '知识入库尚未完成' ? (
-                  <Button size="small" onClick={() => navigate(contractDetailPath(contract.id))}>
-                    前往合同详情入库
+          <div
+            ref={detailRef}
+            className={contractId || loading ? 'review-detail-slot' : undefined}
+            style={loading ? { height: detailHeightRef.current } : undefined}
+          >
+            {loading ? (
+              <div className="review-detail-loading" data-testid="review-detail-loading">
+                <Skeleton active title={false} paragraph={{ rows: 6 }} />
+              </div>
+            ) : (
+              <Space direction="vertical" size={12} style={{ display: 'flex' }}>
+                {contract ? (
+                  <Descriptions column={1} bordered size="small">
+                    <Descriptions.Item label="合同编号">{contract.contractNo}</Descriptions.Item>
+                    <Descriptions.Item label="名称">{contract.title}</Descriptions.Item>
+                    <Descriptions.Item label="合同标识">{contract.id}</Descriptions.Item>
+                    <Descriptions.Item label="合同状态">
+                      <Tag>
+                        {contractStatusLabel(contract.status)}（{contract.status}）
+                      </Tag>
+                    </Descriptions.Item>
+                    <Descriptions.Item label="当前版本">
+                      {current ? `${current.versionLabel} · ${current.filename} · ${current.versionId}` : '还没有当前版本'}
+                    </Descriptions.Item>
+                  </Descriptions>
+                ) : null}
+                <Select
+                  data-testid="version-select"
+                  placeholder="选择文件版本"
+                  value={versionId}
+                  disabled={running || versions.length === 0}
+                  options={versions.map((item) => ({
+                    value: item.versionId,
+                    label: `${item.current ? '当前版本 · ' : ''}${item.versionLabel} · ${item.filename} · ${item.versionId}`,
+                  }))}
+                  onChange={chooseVersion}
+                  popupMatchSelectWidth={false}
+                  className="review-select"
+                  classNames={{ popup: { root: 'review-select-popup' } }}
+                />
+                {contract && versions.length === 0 ? (
+                  <Alert type="warning" showIcon message="该合同还没有可审核的文件版本，请先在合同管理中创建版本。" />
+                ) : null}
+                <Typography.Text data-testid="knowledge-status">
+                  知识入库：{knowledgeStatusLabel(knowledgeStatus)}
+                  {knowledgeStatus ? `（${knowledgeStatus}）` : ''}
+                </Typography.Text>
+                {knowledgeError ? <Alert type="error" showIcon message={knowledgeError} /> : null}
+                {contract && versions.length > 0 && !gate.allowed ? (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    message={gate.reason}
+                    action={
+                      gate.reason === '知识入库尚未完成' ? (
+                        <Button size="small" onClick={() => navigate(contractDetailPath(contract.id))}>
+                          前往合同详情入库
+                        </Button>
+                      ) : null
+                    }
+                  />
+                ) : null}
+                <Space wrap>
+                  <Button data-testid="start-review" type="primary" disabled={!gate.allowed || running} onClick={() => void start()}>
+                    {running ? '正在处理' : '发起审查'}
                   </Button>
-                ) : null
-              }
-            />
-          ) : null}
-          <Space wrap>
-            <Button data-testid="start-review" type="primary" disabled={!gate.allowed || running} onClick={() => void start()}>
-              {running ? '正在处理' : '发起审查'}
-            </Button>
-            {contract ? (
-              <Button onClick={() => navigate(contractDetailPath(contract.id))} disabled={running}>
-                返回合同详情
-              </Button>
-            ) : null}
-          </Space>
+                  {contract ? (
+                    <Button onClick={() => navigate(contractDetailPath(contract.id))} disabled={running}>
+                      返回合同详情
+                    </Button>
+                  ) : null}
+                </Space>
+              </Space>
+            )}
+          </div>
         </Space>
       </Card>
       <Card title="审核进度">

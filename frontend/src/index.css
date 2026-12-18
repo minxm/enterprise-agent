@@ -41,3 +41,91 @@ body {
   box-sizing: border-box;
   padding: 24px;
 }
+
+.knowledge-page {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow: hidden;
+}
+
+.knowledge-heading {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.knowledge-split {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  gap: 16px;
+  align-items: stretch;
+}
+
+.knowledge-sessions.ant-card {
+  width: 280px;
+  flex: 0 0 280px;
+}
+
+.knowledge-chat.ant-card {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.knowledge-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.knowledge-thread,
+.knowledge-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.knowledge-thread {
+  flex: 1 0 auto;
+  padding: 24px 24px 0;
+}
+
+.knowledge-composer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  flex: 0 0 auto;
+  padding: 12px 24px 24px;
+  background: var(--ant-color-bg-container, #fff);
+}
+
+.review-detail-slot {
+  min-height: 360px;
+}
+
+.review-detail-loading {
+  height: 100%;
+  min-height: 360px;
+  overflow: hidden;
+}
+
+.review-select.ant-select {
+  width: 420px;
+  max-width: 100%;
+  align-self: flex-start;
+}
+
+.review-select-popup.ant-select-dropdown {
+  max-width: min(960px, calc(100vw - 32px));
+}
+
+.review-select-popup.ant-select-dropdown .ant-select-item-option .ant-select-item-option-content {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}

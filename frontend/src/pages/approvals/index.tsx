@@ -47,7 +47,7 @@ export default function ApprovalsPage() {
     {
       title: '人工审批状态',
       dataIndex: 'status',
-      width: 100,
+      width: 160,
       render: (_value: string, task) => <Tag>{approvalCenterDecisionLabel(task)}</Tag>,
     },
     {
@@ -116,7 +116,7 @@ export default function ApprovalsPage() {
             dataSource={items}
             loading={loading}
             pagination={false}
-            scroll={{ x: 1350 }}
+            scroll={{ x: 1410 }}
             locale={{ emptyText: pageError ? '列表没有加载成功' : '还没有审批任务' }}
           />
         </Space>

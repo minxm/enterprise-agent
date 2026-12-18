@@ -2,6 +2,7 @@ package com.example.enterprise.internal;
 
 import com.example.enterprise.contract.ContractRepository;
 import com.example.enterprise.file.FileException;
+import com.example.enterprise.file.KnowledgeFileTypes;
 import com.example.enterprise.file.ObjectStorage;
 import com.example.enterprise.file.StoredFileRepository;
 import com.example.enterprise.file.StoredFileRepository.StoredFileRow;
@@ -11,7 +12,6 @@ import java.io.InputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
-import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,8 +25,6 @@ import org.springframework.transaction.annotation.Transactional;
 public class InternalFileService {
 
     private static final Logger log = LoggerFactory.getLogger(InternalFileService.class);
-    private static final Set<String> KNOWLEDGE_TYPES = Set.of("pdf", "docx");
-
     private final ContractRepository contracts;
     private final StoredFileRepository files;
     private final ObjectStorage storage;
@@ -72,7 +70,7 @@ public class InternalFileService {
         }
         StoredFileRow row = files.find(grant.tenantId(), grant.fileId())
                 .filter(file -> "ready".equals(file.status()))
-                .filter(file -> KNOWLEDGE_TYPES.contains(file.extension()))
+                .filter(file -> KnowledgeFileTypes.accepts(file.extension()))
                 .orElseThrow(() -> new FileException(HttpStatus.NOT_FOUND, "文件不存在"));
         return new Located(row);
     }

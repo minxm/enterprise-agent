@@ -36,6 +36,36 @@ const STRATEGIES = [
   { value: 'hybrid_rerank', label: '混合检索并重排序' },
 ];
 
+const cardStyle = {
+  height: '100%',
+  minHeight: 0,
+  display: 'flex',
+  flexDirection: 'column' as const,
+  overflow: 'hidden',
+};
+
+const cardBodyStyle = {
+  flex: '1 1 auto',
+  minHeight: 0,
+  overflow: 'auto' as const,
+  overscrollBehavior: 'contain' as const,
+};
+
+const cardStyles = {
+  header: { flex: '0 0 auto' },
+  body: cardBodyStyle,
+};
+
+const chatCardStyles = {
+  header: { flex: '0 0 auto' },
+  body: {
+    ...cardBodyStyle,
+    display: 'flex',
+    flexDirection: 'column' as const,
+    padding: 0,
+  },
+};
+
 export default function KnowledgeQaPage() {
   const [restoreId] = useState<string | undefined>(() => restoreConversationId());
   const [conversationId, setConversationId] = useState<string | undefined>(restoreId);
@@ -54,7 +84,15 @@ export default function KnowledgeQaPage() {
   const abortRef = useRef<AbortController | undefined>(undefined);
   const listRequest = useRef(0);
   const historyErrorRef = useRef(false);
+  const chatCardRef = useRef<HTMLDivElement>(null);
   const running = turns.some((turn) => turn.run.running);
+
+  useEffect(() => {
+    const body = chatCardRef.current?.querySelector('.ant-card-body');
+    if (body instanceof HTMLElement) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }, [turns, historyLoading]);
 
   useEffect(() => {
     const generation = viewRef.current.generation;
@@ -320,19 +358,26 @@ export default function KnowledgeQaPage() {
   const selected = conversations.find((item) => item.conversationId === conversationId);
 
   return (
-    <Space direction="vertical" size={16} style={{ display: 'flex' }}>
-      <Typography.Title level={3} style={{ margin: 0 }}>
-        知识问答与合同查询
-      </Typography.Title>
-      <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-        可以询问知识库，也可以查询合同。例如：查询合同编号 HT-2026-001 的基本信息、当前版本和审批状态。答案在本轮执行结束后一次返回。
-      </Typography.Paragraph>
-      <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-        <Card title={`会话${conversationTotal > 0 ? `（${conversationTotal}）` : ''}`} style={{ width: 280, flex: '0 0 280px' }}>
-          <Space direction="vertical" size={8} style={{ display: 'flex' }}>
-            <Button onClick={() => openConversation(undefined)} block>
-              新建对话
-            </Button>
+    <div className="knowledge-page">
+      <div className="knowledge-heading">
+        <Typography.Title level={3} style={{ margin: 0 }}>
+          知识问答与合同查询
+        </Typography.Title>
+        <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
+          可以询问知识库，也可以查询合同。例如：查询合同编号 HT-2026-001 的基本信息、当前版本和审批状态。答案在本轮执行结束后一次返回。
+        </Typography.Paragraph>
+      </div>
+      <div className="knowledge-split">
+        <Card
+          className="knowledge-sessions"
+          title={`会话${conversationTotal > 0 ? `（${conversationTotal}）` : ''}`}
+          style={cardStyle}
+          styles={cardStyles}
+        >
+          <Button onClick={() => openConversation(undefined)} block>
+            新建对话
+          </Button>
+          <div className="knowledge-session-list">
             {conversations.map((item) => (
               <Button
                 key={item.conversationId}
@@ -351,17 +396,22 @@ export default function KnowledgeQaPage() {
               </Button>
             ) : null}
             {listError ? <Typography.Text type="danger">{listError}</Typography.Text> : null}
-          </Space>
+          </div>
         </Card>
         <Card
+          ref={chatCardRef}
+          className="knowledge-chat"
           title={selected ? conversationLabel(selected) : conversationId ? conversationLabel({ conversationId, createdAt: undefined }) : '新会话'}
-          style={{ flex: '1 1 480px' }}
+          style={cardStyle}
+          styles={chatCardStyles}
         >
-          <Space direction="vertical" size={12} style={{ display: 'flex' }}>
+          <div className="knowledge-thread">
             {historyLoading ? <Typography.Text type="secondary">正在读取历史消息</Typography.Text> : null}
             {turns.map((turn) => (
               <TurnView key={turn.id} turn={turn} active={turn.id === activeId} />
             ))}
+          </div>
+          <div className="knowledge-composer">
             <Input.TextArea
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
@@ -379,10 +429,10 @@ export default function KnowledgeQaPage() {
               </Button>
             </Space>
             {pageError ? <Typography.Text type="danger">{pageError}</Typography.Text> : null}
-          </Space>
+          </div>
         </Card>
       </div>
-    </Space>
+    </div>
   );
 }
 

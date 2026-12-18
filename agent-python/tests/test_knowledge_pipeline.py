@@ -7,6 +7,7 @@ in-memory stand-ins, so these tests do not prove a pgvector row exists.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import threading
 from dataclasses import replace
@@ -20,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from app.clients.java_backend.file_client import FileFetchError, FilePayload, JavaFileClient
 from app.core.config import Settings, settings
-from app.documents.extract import extract_document
+from app.documents.extract import MAX_TEXT_CHARACTERS, extract_document
 from app.knowledge.chunking import chunk_text
 from app.knowledge.embeddings import EmbeddingAPIError
 from app.knowledge.ingest import IngestResult
@@ -729,7 +730,10 @@ def test_pdf_docx_and_txt_are_stored_in_pgvector_once(ingestion_db):
         text_reader = SqlContractText(ingestion_db.pool)
         review_task = {"tenant_id": str(txt.tenant_id), "file_id": str(txt.file_id)}
         stored_txt_chunks = text_reader.load_chunks(review_task)
-        foreign_txt_chunks = text_reader.load_chunks({"tenant_id": str(uuid4()), "file_id": str(txt.file_id)})
+        from app.agents.contract_review.service import ReviewFlowError
+
+        with pytest.raises(ReviewFlowError, match="知识入库尚未完成"):
+            text_reader.load_chunks({"tenant_id": str(uuid4()), "file_id": str(txt.file_id)})
         keyword_review = build_review(
             review_task,
             [
@@ -754,16 +758,91 @@ def test_pdf_docx_and_txt_are_stored_in_pgvector_once(ingestion_db):
         assert txt_rows["source_encoding"] == "gb18030"
         assert "付款条款" in txt_rows["text"]
         assert txt_rows["vectors"] == txt_rows["chunks"]
+        assert pdf_rows["file_type"] == "pdf" and pdf_rows["source_encoding"] is None
+        assert docx_rows["file_type"] == "docx" and docx_rows["source_encoding"] is None
+        assert _metadata(txt_rows, "txt", "gb18030")
+        assert _metadata(pdf_rows, "pdf", None)
+        assert _metadata(docx_rows, "docx", None)
         assert txt_foreign_rows["documents"] == 0
         assert [chunk.chunk_index for chunk in stored_txt_chunks] == list(range(txt_rows["chunks"]))
         assert all(chunk.chunk_id and chunk.content in txt_rows["text"] for chunk in stored_txt_chunks)
-        assert foreign_txt_chunks == []
         assert {finding["code"] for finding in keyword_review["findings"]} >= {"payment_term"}
         assert client.inputs
     finally:
         _cleanup(ingestion_db.pool, pdf, tenant_transaction)
         _cleanup(ingestion_db.pool, docx, tenant_transaction)
         _cleanup(ingestion_db.pool, txt, tenant_transaction)
+
+
+def test_txt_source_encodings_are_stored_and_invalid_text_is_not_persisted(ingestion_db):
+    from app.knowledge.ingest import KnowledgeIngestionService
+    from app.knowledge.ingestion_job import SqlIngestionJobStore
+    from app.knowledge.retrieval import VectorRetriever
+    from app.knowledge.vectorization import VectorizationService
+    from app.persistence.postgres import tenant_transaction
+    from test_vectorization import FakeEmbeddingClient
+
+    tenant_id = uuid4()
+    utf8 = "甲方应于 2026 年付款，金额￥1,000.50。\n乙方承担保密义务。"
+    gb18030 = "甲方应于2026年12月31日前付款，乙方承担保密义务。"
+    samples = (
+        ("utf-8", utf8.encode("utf-8"), utf8),
+        ("utf-8-sig", codecs.BOM_UTF8 + "合同正文。\r\n".encode("utf-8"), "合同正文。"),
+        ("gb18030", gb18030.encode("gb18030"), gb18030),
+    )
+    rejected = (
+        (b"\xff\xff\x81", "TXT 编码无法识别，请另存为 UTF-8 或 GB18030 后重试"),
+        (codecs.BOM_UTF8 + b"\xff", "TXT 编码无法识别，请另存为 UTF-8 或 GB18030 后重试"),
+        (b"", "文档解析失败"),
+        (" \t\r\n\r ".encode("utf-8"), "TXT 文件为空或只包含空白字符"),
+        (b"clause\x01text", "TXT 文件包含不支持的控制字符"),
+        (b"a" * (MAX_TEXT_CHARACTERS + 1), "TXT 文本超过处理长度限制"),
+    )
+    client = FakeEmbeddingClient(seed=0.2)
+    client.embed_query = lambda text: client.embed([text])[0]  # type: ignore[method-assign]
+    pipeline = KnowledgePipeline(
+        files=RecordingFiles(),
+        jobs=SqlIngestionJobStore(ingestion_db.pool),
+        ingestion=KnowledgeIngestionService(ingestion_db.pool),
+        vectorization=VectorizationService(ingestion_db.pool, client),
+    )
+    payloads = [
+        _payload(content, "txt", tenant_id=tenant_id) for _encoding, content, _text in samples
+    ]
+    refused = [_payload(content, "txt", tenant_id=tenant_id) for content, _message in rejected]
+    try:
+        stored_rows = []
+        for payload, (encoding, _content, text) in zip(payloads, samples, strict=True):
+            job = pipeline.run_payload(payload)
+            rows = _stored(ingestion_db.pool, payload, tenant_transaction)
+            stored_rows.append(rows)
+            assert job is not None and job.status == "ready"
+            assert rows["file_type"] == "txt"
+            assert rows["source_encoding"] == encoding
+            assert text in rows["text"]
+            assert "\ufffd" not in rows["text"]
+            assert rows["vectors"] == rows["chunks"] >= 1
+            assert rows["vector_width"] == 1024
+            assert _metadata(rows, "txt", encoding)
+
+        hits = VectorRetriever(ingestion_db.pool, client).search(
+            tenant_id,
+            "付款",
+            document_id=stored_rows[0]["document_id"],
+        )
+        foreign_hits = VectorRetriever(ingestion_db.pool, client).search(uuid4(), "付款")
+        assert hits and hits[0].content in stored_rows[0]["text"]
+        assert hits[0].similarity == 1
+        assert foreign_hits == []
+
+        for payload, (_content, message) in zip(refused, rejected, strict=True):
+            job = pipeline.run_payload(payload)
+            rows = _stored(ingestion_db.pool, payload, tenant_transaction)
+            assert job is not None and job.status == "failed" and job.error == message
+            assert rows["documents"] == 0
+    finally:
+        for payload in (*payloads, *refused):
+            _cleanup(ingestion_db.pool, payload, tenant_transaction)
 
 
 def test_vector_update_failure_rolls_back_and_retry_keeps_one_document(ingestion_db):
@@ -820,7 +899,7 @@ def _stored(pool: object, payload: FilePayload, tenant_transaction: object) -> d
             return {"documents": 0, "chunks": 0, "vectors": 0, "vector_width": 0, "text": "", "document_id": None}
         rows = connection.execute(
             """
-            select chunk_index, content, embedding::text
+            select chunk_index, content, embedding::text, metadata
             from agent.knowledge_chunk
             where tenant_id = %s and document_id = %s
             order by chunk_index
@@ -838,7 +917,16 @@ def _stored(pool: object, payload: FilePayload, tenant_transaction: object) -> d
         "file_type": document[1],
         "source_encoding": document[2],
         "chunk_indexes": [row[0] for row in rows],
+        "chunk_metadata": [row[3] for row in rows],
     }
+
+
+def _metadata(rows: dict[str, object], file_type: str, source_encoding: str | None) -> bool:
+    metadata = rows["chunk_metadata"]
+    return bool(metadata) and all(
+        item.get("file_type") == file_type and item.get("source_encoding") == source_encoding
+        for item in metadata
+    )
 
 
 def _cleanup(pool: object, payload: FilePayload, tenant_transaction: object) -> None:

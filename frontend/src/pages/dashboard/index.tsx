@@ -1,7 +1,7 @@
 import { useAgentHealth, useJavaHealth } from '../../hooks/useAgentHealth';
 import { RequestError } from '../../api/request';
 import type { UseQueryResult } from '@tanstack/react-query';
-import { Button, Card, Col, Row, Tag, Typography } from 'antd';
+import { Button, Card, Col, Row, Space, Tag, Typography } from 'antd';
 
 const capabilities = ['合同审核', '知识检索', '智能审批'];
 
@@ -47,11 +47,13 @@ export default function DashboardPage() {
       <Row gutter={[16, 16]}>
         <Col xs={24} lg={12}>
           <Card title="核心能力">
-            {capabilities.map((item) => (
-              <Tag key={item} color="blue" style={{ marginBottom: 8 }}>
-                {item}
-              </Tag>
-            ))}
+            <Space size={8} wrap>
+              {capabilities.map((item) => (
+                <Tag key={item} color="blue">
+                  {item}
+                </Tag>
+              ))}
+            </Space>
           </Card>
         </Col>
         <Col xs={24} lg={12}>

@@ -56,12 +56,13 @@ TXT 解码并进行换行规范化后的文本是现有分块和模型提示词�
 
 ## 5. 测试结果
 
-- Python：`test_extract.py`、`test_contract_review_model.py` 和不访问数据库的 `test_knowledge_pipeline.py`：**65 passed，2 deselected**。覆盖 UTF-8、BOM、GB18030、非法字节、空白、控制字符、20 MiB 文件限制、100,000 字符限制、用户可读错误、TXT 文件客户端、分块/Embedding 控制流和 Mock 模型原文核验。
-- 前端 Vitest：相关上传和审查用例 **17 passed**。
-- 前端 TypeScript：`tsc --noEmit` 成功。
-- Java：`FileRulesTest` **5 passed**，覆盖 UTF-8 BOM、GB18030、空/非法 TXT 及错误提示。测试运行使用本机 JBR；Maven resources 阶段因工作区资源文件访问被拒，随后跳过资源复制并重新编译、测试成功。
-- 隔离 PostgreSQL/pgvector 集成用例已增加：会用迁移后的临时测试库验证 TXT 入库类型、编码列、向量数、chunk ID/index、合同文本读取和跨租户不可见性。该用例未执行：当前测试 fixture 会调用 `apply_migrations`，本任务禁止擅自运行迁移。故本报告不将 Mock/unit 结果称为真实数据库验收。
-- 未发起审批、未调用真实模型，也未访问或修改运行中环境。
+2026-12-17 复核。实现已在工作区中，本次没有改业务源码，也没有对 `day119accept` 执行迁移。
+
+- Python：`test_extract.py`、`test_contract_review_model.py`、`test_knowledge_pipeline.py`，排除会连接数据库的用例后 **71 passed，1 deselected**。覆盖 UTF-8、BOM、GB18030、非法字节、空白、控制字符、20 MiB 文件限制、100,000 字符限制、用户可读错误、TXT 文件客户端、分块/Embedding 控制流、PDF/DOCX 原有解析，以及 Mock 模型下 TXT 分块的原文摘录核验。
+- 依赖 `ingestion_db` 的 PostgreSQL/pgvector 用例 **1 skipped**。原因是没有设置 `INTEGRATION_ENV_FILE`。该 fixture 会调用 `apply_migrations`。当前没有一份已声明隔离、且不是 `day119_accept` 的测试库，因此没有运行。这不能当作数据库验收。
+- 前端 Vitest：`review.test.ts`、`upload.test.ts`、`knowledge.test.ts` **22 passed**。
+- Java：`FileRulesTest` **5 passed**，覆盖 UTF-8 BOM、GB18030、空文件和非法 TXT。Maven 只编译了本机 `backend-java/target`，没有重启或部署正在运行的服务。
+- 未发起审批，未调用真实模型，未修改运行中的容器或数据卷。
 
 ## 6. 尚未完成事项和风险
 

@@ -23,6 +23,10 @@ class FileRulesTest {
         assertEquals("docx", FileTypes.detect("clause.docx", docx()).extension());
         assertEquals("doc", FileTypes.detect("clause.doc", ole()).extension());
         assertEquals("txt", FileTypes.detect("note.txt", "条款\n".getBytes(StandardCharsets.UTF_8)).extension());
+        assertTrue(KnowledgeFileTypes.accepts("txt"));
+        assertTrue(KnowledgeFileTypes.accepts("PDF"));
+        assertTrue(KnowledgeFileTypes.accepts("docx"));
+        assertFalse(KnowledgeFileTypes.accepts("doc"));
     }
 
     @Test
