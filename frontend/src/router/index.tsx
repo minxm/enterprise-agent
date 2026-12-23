@@ -9,6 +9,8 @@ import ContractsPage from '../pages/contracts';
 import ContractDetailPage from '../pages/contracts/detail';
 import DashboardPage from '../pages/dashboard';
 import KnowledgeQaPage from '../pages/knowledge';
+import InvitePage from '../pages/invite';
+import InvitationsPage from '../pages/invitations';
 import LoginPage from '../pages/login';
 import MemoryPage from '../pages/memory';
 import ReviewsPage from '../pages/reviews';
@@ -17,6 +19,7 @@ import RegisterPage from '../pages/register';
 export const router = createBrowserRouter([
   { path: '/login', element: <LoginPage /> },
   { path: '/register', element: <RegisterPage /> },
+  { path: '/invite', element: <InvitePage /> },
   {
     path: '/',
     element: <RequireAuth />,
@@ -33,6 +36,7 @@ export const router = createBrowserRouter([
           { path: 'approvals/:approvalId', element: <ApprovalDetailPage /> },
           { path: 'knowledge', element: <KnowledgeQaPage /> },
           { path: 'memories', element: <MemoryPage /> },
+          { path: 'invitations', element: <InvitationsPage /> },
           { path: '*', element: <NotFound /> },
         ],
       },

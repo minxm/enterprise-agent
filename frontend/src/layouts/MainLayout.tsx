@@ -5,16 +5,18 @@ import {
   FileTextOutlined,
   ProfileOutlined,
   ReadOutlined,
+  UserAddOutlined,
 } from '@ant-design/icons';
 import { Button, Layout, Menu } from 'antd';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { listInvitations } from '../api/invitations';
 import { logoutFromServer } from '../auth/logout';
 import { useAppStore } from '../stores/appStore';
 
 const { Header, Sider, Content } = Layout;
 
-const menuItems = [
+const baseMenuItems = [
   { key: '/dashboard', icon: <DashboardOutlined />, label: '工作台' },
   { key: '/contracts', icon: <FileTextOutlined />, label: '合同管理' },
   { key: '/reviews', icon: <AuditOutlined />, label: '智能审核' },
@@ -23,15 +25,42 @@ const menuItems = [
   { key: '/memories', icon: <ProfileOutlined />, label: '长期记忆' },
 ];
 
+const invitationMenuItem = { key: '/invitations', icon: <UserAddOutlined />, label: '员工邀请' };
+
+/** 没有 tenant:manage 时不放邀请入口。页面和接口仍会拒绝直接访问。 */
+export function navigationItems(canManageInvitations: boolean) {
+  return canManageInvitations ? [...baseMenuItems, invitationMenuItem] : baseMenuItems;
+}
+
 export default function MainLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const [logoutPending, setLogoutPending] = useState(false);
+  const [canManageInvitations, setCanManageInvitations] = useState(false);
   const collapsed = useAppStore((state) => state.sidebarCollapsed);
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
+  const menuItems = navigationItems(canManageInvitations);
   const selectedKey =
     menuItems.find((item) => location.pathname === item.key || location.pathname.startsWith(`${item.key}/`))?.key ??
     '';
+
+  useEffect(() => {
+    let cancelled = false;
+    void listInvitations()
+      .then(() => {
+        if (!cancelled) {
+          setCanManageInvitations(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCanManageInvitations(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const logout = () => {
     if (logoutPending) {

@@ -4,7 +4,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { clearAccessToken, rememberAccessToken } from '../api/request';
 import RequireAuth from './RequireAuth';
 
-const businessPaths = ['/dashboard', '/contracts', '/reviews', '/approvals', '/knowledge', '/memories'];
+const businessPaths = ['/dashboard', '/contracts', '/reviews', '/approvals', '/knowledge', '/memories', '/invitations'];
 
 afterEach(() => {
   clearAccessToken();

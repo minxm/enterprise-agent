@@ -70,6 +70,7 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/integration/agent/health").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/register").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/auth/invitations/preview", "/api/auth/invitations/accept").permitAll()
                         .requestMatchers("/internal/v1/**").permitAll()
                         .anyRequest().authenticated())
                 .build();

@@ -14,8 +14,14 @@ export default function LoginPage() {
   const logoutUnconfirmed = Boolean(
     (location.state as { logoutUnconfirmed?: boolean } | null)?.logoutUnconfirmed,
   );
-  const registrationState = location.state as { registrationComplete?: boolean; tenantCode?: string; username?: string } | null;
+  const registrationState = location.state as {
+    registrationComplete?: boolean;
+    invitationAccepted?: boolean;
+    tenantCode?: string;
+    username?: string;
+  } | null;
   const registrationComplete = Boolean(registrationState?.registrationComplete);
+  const invitationAccepted = Boolean(registrationState?.invitationAccepted);
 
   if (existingToken) {
     return <Navigate to="/dashboard" replace />;
@@ -47,6 +53,15 @@ export default function LoginPage() {
             type="success"
             showIcon
             message="企业注册成功，请使用以下信息登录"
+            description={`企业编码：${registrationState?.tenantCode ?? ''}；登录账号：${registrationState?.username ?? ''}`}
+            style={{ marginBottom: 16 }}
+          />
+        ) : null}
+        {invitationAccepted ? (
+          <Alert
+            type="success"
+            showIcon
+            message="邀请已接受，请使用以下信息登录"
             description={`企业编码：${registrationState?.tenantCode ?? ''}；登录账号：${registrationState?.username ?? ''}`}
             style={{ marginBottom: 16 }}
           />

@@ -1,0 +1,33 @@
+# Persistent PostgreSQL for integration tests.
+# Project name, container, port, database and volume are separate from day119accept
+# and from the tmpfs container enterprise-agent-it-pg. Do not add this file to those stacks.
+name: phase2-it
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg16
+    container_name: phase2-it-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      BUSINESS_MIGRATOR_PASSWORD: ${BUSINESS_MIGRATOR_PASSWORD:?BUSINESS_MIGRATOR_PASSWORD is required}
+      BUSINESS_APP_PASSWORD: ${BUSINESS_APP_PASSWORD:?BUSINESS_APP_PASSWORD is required}
+      AGENT_MIGRATOR_PASSWORD: ${AGENT_MIGRATOR_PASSWORD:?AGENT_MIGRATOR_PASSWORD is required}
+      AGENT_APP_PASSWORD: ${AGENT_APP_PASSWORD:?AGENT_APP_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:?POSTGRES_PORT is required}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ../../database/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  postgres-data:
+    name: phase2-it-postgres-data
