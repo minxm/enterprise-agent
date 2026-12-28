@@ -5,12 +5,14 @@ import {
   FileTextOutlined,
   ProfileOutlined,
   ReadOutlined,
+  TeamOutlined,
   UserAddOutlined,
 } from '@ant-design/icons';
 import { Button, Layout, Menu } from 'antd';
 import { useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { listInvitations } from '../api/invitations';
+import { listMembers } from '../api/members';
 import { logoutFromServer } from '../auth/logout';
 import { useAppStore } from '../stores/appStore';
 
@@ -25,11 +27,19 @@ const baseMenuItems = [
   { key: '/memories', icon: <ProfileOutlined />, label: '长期记忆' },
 ];
 
+const memberMenuItem = { key: '/members', icon: <TeamOutlined />, label: '成员管理' };
 const invitationMenuItem = { key: '/invitations', icon: <UserAddOutlined />, label: '员工邀请' };
 
-/** 没有 tenant:manage 时不放邀请入口。页面和接口仍会拒绝直接访问。 */
-export function navigationItems(canManageInvitations: boolean) {
-  return canManageInvitations ? [...baseMenuItems, invitationMenuItem] : baseMenuItems;
+/** 没有 tenant:manage 时不放成员或邀请入口。页面和接口仍会拒绝直接访问。 */
+export function navigationItems(canManageInvitations: boolean, canManageMembers = false) {
+  const items = [...baseMenuItems];
+  if (canManageMembers) {
+    items.push(memberMenuItem);
+  }
+  if (canManageInvitations) {
+    items.push(invitationMenuItem);
+  }
+  return items;
 }
 
 export default function MainLayout() {
@@ -37,9 +47,10 @@ export default function MainLayout() {
   const location = useLocation();
   const [logoutPending, setLogoutPending] = useState(false);
   const [canManageInvitations, setCanManageInvitations] = useState(false);
+  const [canManageMembers, setCanManageMembers] = useState(false);
   const collapsed = useAppStore((state) => state.sidebarCollapsed);
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
-  const menuItems = navigationItems(canManageInvitations);
+  const menuItems = navigationItems(canManageInvitations, canManageMembers);
   const selectedKey =
     menuItems.find((item) => location.pathname === item.key || location.pathname.startsWith(`${item.key}/`))?.key ??
     '';
@@ -55,6 +66,24 @@ export default function MainLayout() {
       .catch(() => {
         if (!cancelled) {
           setCanManageInvitations(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listMembers()
+      .then(() => {
+        if (!cancelled) {
+          setCanManageMembers(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCanManageMembers(false);
         }
       });
     return () => {

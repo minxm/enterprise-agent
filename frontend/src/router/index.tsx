@@ -11,6 +11,7 @@ import DashboardPage from '../pages/dashboard';
 import KnowledgeQaPage from '../pages/knowledge';
 import InvitePage from '../pages/invite';
 import InvitationsPage from '../pages/invitations';
+import MembersPage from '../pages/members';
 import LoginPage from '../pages/login';
 import MemoryPage from '../pages/memory';
 import ReviewsPage from '../pages/reviews';
@@ -36,6 +37,7 @@ export const router = createBrowserRouter([
           { path: 'approvals/:approvalId', element: <ApprovalDetailPage /> },
           { path: 'knowledge', element: <KnowledgeQaPage /> },
           { path: 'memories', element: <MemoryPage /> },
+          { path: 'members', element: <MembersPage /> },
           { path: 'invitations', element: <InvitationsPage /> },
           { path: '*', element: <NotFound /> },
         ],
