@@ -1,7 +1,16 @@
-import { Button, Card, Modal, Select, Space, Table, Tag, Typography, Alert } from 'antd';
+import { Button, Card, Input, Modal, Select, Space, Table, Tag, Typography, Alert } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useCallback, useEffect, useState } from 'react';
-import { fetchMemories } from '../../api/memories';
+import { fetchConversations } from '../../api/knowledgeQa';
+import {
+  confirmMemoryCandidate,
+  extractMemoryCandidates,
+  fetchMemories,
+  fetchMemory,
+  fetchMemoryCandidates,
+  rejectMemoryCandidate,
+} from '../../api/memories';
+import type { ConversationSummary } from '../../knowledge/sessions';
 import { commitArchive, commitDelete, commitMemory } from '../../memory/actions';
 import {
   ARCHIVE_CONFIRM,
@@ -21,6 +30,7 @@ import {
   type MemoryScope,
   type MemoryStatus,
   type MemoryType,
+  type MemoryCandidateView,
   type MemoryView,
 } from '../../memory/catalog';
 import MemoryEditor, { type MemoryDraft } from './MemoryEditor';
@@ -33,16 +43,27 @@ export default function MemoryPage() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<MemoryView>();
   const [submitting, setSubmitting] = useState(false);
+  const [candidates, setCandidates] = useState<MemoryCandidateView[]>([]);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversationId, setConversationId] = useState<string>();
+  const [extractScope, setExtractScope] = useState<MemoryScope>('user');
+  const [extracting, setExtracting] = useState(false);
+  const [confirming, setConfirming] = useState<MemoryCandidateView>();
+  const [confirmText, setConfirmText] = useState('');
+  const [detail, setDetail] = useState<MemoryView>();
 
   const load = useCallback(async (nextFilter: MemoryFilter) => {
     setLoading(true);
     try {
       const memories = await fetchMemories(nextFilter);
+      const pending = await fetchMemoryCandidates(nextFilter.scope);
       setItems(memories);
+      setCandidates(pending);
       setPageError(undefined);
       return true;
     } catch (error: unknown) {
       setItems([]);
+      setCandidates([]);
       setPageError(memoryErrorText(error));
       return false;
     } finally {
@@ -53,6 +74,12 @@ export default function MemoryPage() {
   useEffect(() => {
     void load(filter);
   }, [filter, load]);
+
+  useEffect(() => {
+    void fetchConversations()
+      .then((page) => setConversations(page.items))
+      .catch(() => setConversations([]));
+  }, []);
 
   const submit = async (draft: MemoryDraft) => {
     setSubmitting(true);
@@ -125,9 +152,19 @@ export default function MemoryPage() {
     {
       title: '操作',
       key: 'actions',
-      width: 180,
+      width: 240,
       render: (_value, memory) => (
         <Space>
+          <Button
+            type="link"
+            onClick={() => {
+              void fetchMemory(memory.id)
+                .then((record) => setDetail(record))
+                .catch((error: unknown) => setPageError(memoryErrorText(error)));
+            }}
+          >
+            详情
+          </Button>
           <Button
             type="link"
             disabled={memory.status === 'deleted'}
@@ -155,7 +192,7 @@ export default function MemoryPage() {
         长期记忆
       </Typography.Title>
       <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-        这里管理你主动保存的偏好。个人记忆只属于当前用户；租户记忆是否可以创建，由服务端权限决定。
+        这里管理个人记忆和企业记忆。它们是 Agent 可召回的偏好，不是知识问答配置，也不能当作合同事实。AI 提取的内容只会成为候选，确认前不会写入正式记忆。
       </Typography.Paragraph>
       <Card>
           <Space direction="vertical" size={16} style={{ display: 'flex' }}>
@@ -200,6 +237,82 @@ export default function MemoryPage() {
               </Button>
             </Space>
             {pageError ? <Alert type="error" showIcon message={pageError} /> : null}
+            <Space wrap>
+              <Select
+                allowClear
+                placeholder="选择会话后提取候选"
+                style={{ width: 280 }}
+                value={conversationId}
+                options={conversations.map((item) => ({
+                  value: item.conversationId,
+                  label: item.conversationId,
+                }))}
+                onChange={(value?: string) => setConversationId(value)}
+              />
+              <Select
+                style={{ width: 140 }}
+                value={extractScope}
+                options={MEMORY_SCOPES.map((scope) => ({ value: scope, label: scopeLabel(scope) }))}
+                onChange={(scope: MemoryScope) => setExtractScope(scope)}
+              />
+              <Button
+                loading={extracting}
+                disabled={!conversationId}
+                onClick={() => {
+                  if (!conversationId) {
+                    return;
+                  }
+                  setExtracting(true);
+                  void extractMemoryCandidates(conversationId, extractScope)
+                    .then(() => load(filter))
+                    .catch((error: unknown) => setPageError(memoryErrorText(error)))
+                    .finally(() => setExtracting(false));
+                }}
+              >
+                提取候选
+              </Button>
+            </Space>
+            <Table
+              rowKey="id"
+              columns={[
+                { title: '候选内容', dataIndex: 'content', ellipsis: true },
+                { title: '类型', dataIndex: 'memoryType', width: 120, render: (value: string) => typeLabel(value) },
+                { title: '范围', dataIndex: 'scope', width: 100, render: (value: string) => scopeLabel(value) },
+                {
+                  title: '操作',
+                  key: 'candidate-actions',
+                  width: 180,
+                  render: (_value, candidate: MemoryCandidateView) => (
+                    <Space>
+                      <Button
+                        type="link"
+                        onClick={() => {
+                          setConfirming(candidate);
+                          setConfirmText(candidate.content);
+                        }}
+                      >
+                        确认
+                      </Button>
+                      <Button
+                        type="link"
+                        danger
+                        onClick={() => {
+                          void rejectMemoryCandidate(candidate)
+                            .then(() => load(filter))
+                            .catch((error: unknown) => setPageError(memoryErrorText(error)));
+                        }}
+                      >
+                        拒绝
+                      </Button>
+                    </Space>
+                  ),
+                },
+              ]}
+              dataSource={candidates}
+              loading={loading}
+              pagination={false}
+              locale={{ emptyText: '没有待确认的候选记忆' }}
+            />
             <Table
               rowKey="id"
               columns={columns}
@@ -220,6 +333,56 @@ export default function MemoryPage() {
         }}
         onSubmit={(draft) => void submit(draft)}
       />
+      <Modal
+        title="记忆详情"
+        open={Boolean(detail)}
+        footer={null}
+        onCancel={() => setDetail(undefined)}
+      >
+        {detail ? (
+          <Space direction="vertical" size={8} style={{ display: 'flex' }}>
+            <Typography.Paragraph style={{ margin: 0 }}>{detail.content || '（正文已清空）'}</Typography.Paragraph>
+            <Typography.Text type="secondary">
+              {scopeLabel(detail.scope)} · {typeLabel(detail.memoryType)} · {statusLabel(detail.status)} · 版本 {detail.version}
+            </Typography.Text>
+          </Space>
+        ) : null}
+      </Modal>
+      <Modal
+        title="确认这条候选记忆？"
+        open={Boolean(confirming)}
+        okText="确认写入"
+        cancelText="取消"
+        confirmLoading={submitting}
+        onCancel={() => {
+          setConfirming(undefined);
+          setConfirmText('');
+        }}
+        onOk={() => {
+          if (!confirming) {
+            return;
+          }
+          setSubmitting(true);
+          void confirmMemoryCandidate(confirming, confirmText)
+            .then(() => {
+              setConfirming(undefined);
+              setConfirmText('');
+              return load(filter);
+            })
+            .catch((error: unknown) => setPageError(memoryErrorText(error)))
+            .finally(() => setSubmitting(false));
+        }}
+      >
+        <Typography.Paragraph type="secondary">
+          确认后才会写入正式记忆。未确认的候选不会被任何 Agent 召回。
+        </Typography.Paragraph>
+        <Input.TextArea
+          rows={4}
+          maxLength={1000}
+          value={confirmText}
+          onChange={(event) => setConfirmText(event.target.value)}
+        />
+      </Modal>
     </Space>
   );
 }

@@ -9,6 +9,19 @@ export type MemoryScope = (typeof MEMORY_SCOPES)[number];
 export type MemoryType = (typeof MEMORY_TYPES)[number];
 export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
 
+export interface MemoryCandidateView {
+  id: string;
+  scope: MemoryScope | string;
+  memoryType: MemoryType | string;
+  content: string;
+  source: string;
+  sourceConversationId?: string | null;
+  status: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  version: number;
+}
+
 export interface MemoryView {
   id: string;
   scope: MemoryScope | string;

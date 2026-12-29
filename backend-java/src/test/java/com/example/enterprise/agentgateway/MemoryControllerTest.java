@@ -18,6 +18,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.example.enterprise.agentgateway.HistoryMessage;
+import com.example.enterprise.agentgateway.MemoryCandidatePage;
+import com.example.enterprise.agentgateway.MemoryCandidateView;
 import com.example.enterprise.auth.AuthenticatedUser;
 import com.example.enterprise.common.request.RequestIdFilter;
 import com.example.enterprise.common.response.GlobalExceptionHandler;
@@ -25,6 +28,7 @@ import com.example.enterprise.config.SecurityConfig;
 import com.example.enterprise.identity.IdentityException;
 import com.example.enterprise.identity.IdentityExceptionHandler;
 import com.example.enterprise.identity.IdentityService;
+import com.example.enterprise.integration.agent.AgentClient;
 import com.example.enterprise.integration.agent.AgentServiceException;
 import com.example.enterprise.integration.agent.MemoryAgentClient;
 import java.time.Instant;
@@ -38,11 +42,13 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
 @WebMvcTest(MemoryController.class)
 @ActiveProfiles("dev")
+@TestPropertySource(properties = "JWT_SECRET=test-jwt-secret-at-least-32-characters")
 @Import({
         GlobalExceptionHandler.class,
         IdentityExceptionHandler.class,
@@ -70,6 +76,9 @@ class MemoryControllerTest {
 
     @MockitoBean
     private MemoryAgentClient memories;
+
+    @MockitoBean
+    private AgentClient agentClient;
 
     @Test
     void rejectsAnUnauthenticatedRequest() throws Exception {
@@ -123,6 +132,22 @@ class MemoryControllerTest {
                 .andExpect(jsonPath("$.message").value("无权读取租户记忆"));
         verify(memories, never()).create(any(), any(), anyBoolean(), anyBoolean(), any(), any(), any(), any(), any());
         verify(memories, never()).list(any(), any(), anyBoolean(), anyBoolean(), any(), any(), any(), anyBoolean());
+        mockMvc.perform(get("/api/v1/agent/memories/candidates")
+                        .with(authentication(principal()))
+                        .queryParam("scope", "tenant"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message").value("无权读取租户记忆"));
+        mockMvc.perform(post("/api/v1/agent/memories/extract")
+                        .with(authentication(principal()))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"conversationId":"%s","scope":"tenant"}
+                                """.formatted(CONVERSATION)))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message").value("无权管理租户记忆"));
+        verify(memories, never()).listCandidates(any(), any(), anyBoolean(), anyBoolean(), any());
+        verify(memories, never()).extract(any(), any(), anyBoolean(), anyBoolean(), any(), any());
+        verifyNoInteractions(conversations);
     }
 
     @Test
@@ -270,6 +295,43 @@ class MemoryControllerTest {
                 .andExpect(jsonPath("$.message").value("请求参数不合法"));
     }
 
+    @Test
+    void extractRequiresAnOwnedConversationAndDoesNotWriteMemoryDirectly() throws Exception {
+        grant(false, false);
+        when(agentClient.readKnowledgeQaHistory(TENANT, USER, CONVERSATION, false))
+                .thenReturn(List.of(new HistoryMessage("user", "以后优先使用表格", "completed", List.of(), List.of())));
+        when(memories.extract(eq(TENANT), eq(USER), eq(false), eq(false), eq("user"), any()))
+                .thenReturn(new MemoryCandidatePage(List.of(candidate())));
+
+        mockMvc.perform(post("/api/v1/agent/memories/extract")
+                        .with(authentication(principal()))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"conversationId":"%s","scope":"user"}
+                                """.formatted(CONVERSATION)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].status").value("pending"))
+                .andExpect(jsonPath("$.data.items[0].content").value("以后优先使用表格"));
+        verify(memories, never()).create(any(), any(), anyBoolean(), anyBoolean(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void confirmingACandidateWritesOnlyAfterTheUserConfirms() throws Exception {
+        grant(false, false);
+        when(memories.getCandidate(TENANT, USER, false, false, MEMORY)).thenReturn(candidate());
+        when(memories.confirmCandidate(eq(TENANT), eq(USER), eq(false), eq(false), any(), eq(1), eq("以后优先使用表格")))
+                .thenReturn(view("user", "以后优先使用表格"));
+
+        mockMvc.perform(post("/api/v1/agent/memories/candidates/" + MEMORY + "/confirm")
+                        .with(authentication(principal()))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedVersion":1,"content":"以后优先使用表格"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.source").value("user_explicit"));
+    }
+
     private void grant(boolean read, boolean write) {
         when(identity.hasPermission(USER, MemoryController.READ_TENANT)).thenReturn(read);
         when(identity.hasPermission(USER, MemoryController.MANAGE_TENANT)).thenReturn(write);
@@ -290,6 +352,12 @@ class MemoryControllerTest {
         return """
                 {"scope":"tenant","memoryType":"organization_practice","content":"租户口径"}
                 """;
+    }
+
+    private static MemoryCandidateView candidate() {
+        Instant at = Instant.parse("2026-01-02T00:00:00Z");
+        return new MemoryCandidateView(
+                MEMORY, "user", "preference", "以后优先使用表格", "model_extract", CONVERSATION, "pending", at, at, 1);
     }
 
     private static MemoryView view(String scope, String content) {

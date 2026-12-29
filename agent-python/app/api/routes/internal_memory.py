@@ -31,7 +31,13 @@ from app.memory.errors import (
     MemoryValidationError,
     MemoryVersionConflict,
 )
-from app.memory.service import MemoryRecord, MemoryService
+from app.memory.extract import (
+    EXTRACT_SYSTEM_PROMPT,
+    conversation_excerpt,
+    extract_user_prompt,
+    parse_candidates,
+)
+from app.memory.service import MemoryCandidate, MemoryRecord, MemoryService
 from app.persistence.authorization_transaction import (
     CONSUME_DENIAL_SQLSTATE,
     UNAVAILABLE_SQLSTATES,
@@ -77,6 +83,35 @@ class VersionMemoryBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_version: int = Field(ge=1)
+
+    @field_validator("expected_version", mode="before")
+    @classmethod
+    def only_int(cls, value: object) -> int:
+        if type(value) is not int:
+            raise ValueError("记忆版本不合法")
+        return value
+
+
+class ConversationTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class ExtractMemoryBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: Literal["user", "tenant"]
+    conversation_id: UUID
+    messages: list[ConversationTurn] = Field(min_length=1, max_length=20)
+
+
+class ConfirmCandidateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(ge=1)
+    content: str | None = Field(default=None, min_length=1, max_length=1000)
 
     @field_validator("expected_version", mode="before")
     @classmethod
@@ -176,6 +211,23 @@ def _matches(
         raise HTTPException(status_code=401, detail="未认证")
     if scope is not None and grant.scope != scope:
         raise HTTPException(status_code=401, detail="未认证")
+
+
+def _public_candidate(record: MemoryCandidate) -> dict[str, object]:
+    return {
+        "id": str(record.id),
+        "scope": record.scope,
+        "memory_type": record.memory_type,
+        "content": record.content,
+        "source": record.source,
+        "source_conversation_id": None
+        if record.source_conversation_id is None
+        else str(record.source_conversation_id),
+        "status": record.status,
+        "created_at": record.created_at.isoformat(),
+        "updated_at": record.updated_at.isoformat(),
+        "version": record.version,
+    }
 
 
 def _public(record: MemoryRecord) -> dict[str, object]:
@@ -395,3 +447,139 @@ def delete_memory(
         expected_version=body.expected_version,
     ))
     return _public(record)
+
+
+@router.get("/memory-candidates", dependencies=[Depends(require_gateway)])
+def list_memory_candidates(
+    request: Request,
+    memory_ticket: str | None = Depends(_header),
+    scope: str | None = Query(default=None),
+    service: MemoryService = Depends(get_memory_service),
+):
+    _reject_unknown(request, {"scope"})
+    if scope is not None and scope not in _SCOPES:
+        raise HTTPException(status_code=422, detail="请求参数不合法")
+    grant = _grant(request, _ticket(memory_ticket))
+    if scope == "tenant":
+        _matches(grant, "memory_list_tenant", scope="tenant")
+    elif scope == "user":
+        _matches(grant, "memory_list_user", scope="user")
+    else:
+        _matches(grant, "memory_list_visible")
+    context = _context(grant)
+    records = _call(lambda: service.list_candidates(context, scope=scope))
+    return {"items": [_public_candidate(record) for record in records]}
+
+
+@router.get("/memory-candidates/{candidate_id}", dependencies=[Depends(require_gateway)])
+def get_memory_candidate(
+    candidate_id: UUID,
+    request: Request,
+    memory_ticket: str | None = Depends(_header),
+    service: MemoryService = Depends(get_memory_service),
+):
+    _reject_unknown(request, set())
+    grant = _grant(request, _ticket(memory_ticket))
+    _matches(grant, "memory_get", memory_id=candidate_id)
+    context = _context(grant)
+    record = _call(lambda: service.get_candidate(context, candidate_id))
+    if record.scope == "tenant" and not grant.allow_tenant_read:
+        raise HTTPException(status_code=404, detail="记忆不存在")
+    return _public_candidate(record)
+
+
+@router.post("/memory-candidates/extract", dependencies=[Depends(require_gateway)])
+def extract_memory_candidates(
+    body: ExtractMemoryBody,
+    request: Request,
+    memory_ticket: str | None = Depends(_header),
+    service: MemoryService = Depends(get_memory_service),
+):
+    grant = _grant(request, _ticket(memory_ticket))
+    if body.scope == "user":
+        _matches(grant, "memory_candidate_create_user", scope="user")
+    else:
+        _matches(grant, "memory_candidate_create_tenant", scope="tenant")
+        if not grant.allow_tenant_write:
+            raise HTTPException(status_code=403, detail="无权访问租户记忆")
+    chat = getattr(request.app.state, "memory_chat", None)
+    complete = getattr(chat, "complete", None)
+    if not callable(complete):
+        raise HTTPException(status_code=503, detail="记忆提取暂时不可用")
+    try:
+        excerpt = conversation_excerpt([item.model_dump() for item in body.messages])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="请求参数不合法") from exc
+    try:
+        raw = complete(system=EXTRACT_SYSTEM_PROMPT, user=extract_user_prompt(body.scope, excerpt))
+    except Exception as exc:
+        logger.warning("memory extract skipped error=%s", exc.__class__.__name__)
+        raise HTTPException(status_code=503, detail="记忆提取暂时不可用") from None
+    proposals = parse_candidates(raw)
+    context = _context(grant)
+    records = _call(lambda: service.store_candidates(
+        context,
+        scope=body.scope,
+        proposals=proposals,
+        source_conversation_id=body.conversation_id,
+    ))
+    logger.info("memory candidates proposed count=%s", len(records))
+    return {"items": [_public_candidate(record) for record in records]}
+
+
+@router.post("/memory-candidates/{candidate_id}/confirm", dependencies=[Depends(require_gateway)])
+def confirm_memory_candidate(
+    candidate_id: UUID,
+    body: ConfirmCandidateBody,
+    request: Request,
+    memory_ticket: str | None = Depends(_header),
+    service: MemoryService = Depends(get_memory_service),
+):
+    grant = _grant(request, _ticket(memory_ticket))
+    if grant.action == "memory_confirm_user":
+        _matches(
+            grant,
+            "memory_confirm_user",
+            memory_id=candidate_id,
+            expected_version=body.expected_version,
+            scope="user",
+        )
+    elif grant.action == "memory_confirm_tenant":
+        _matches(
+            grant,
+            "memory_confirm_tenant",
+            memory_id=candidate_id,
+            expected_version=body.expected_version,
+            scope="tenant",
+        )
+        if not grant.allow_tenant_write:
+            raise HTTPException(status_code=403, detail="无权访问租户记忆")
+    else:
+        raise HTTPException(status_code=401, detail="未认证")
+    context = _context(grant)
+    record = _call(lambda: service.confirm_candidate(
+        context,
+        candidate_id=candidate_id,
+        expected_version=body.expected_version,
+        content=body.content,
+    ))
+    return _public(record)
+
+
+@router.post("/memory-candidates/{candidate_id}/reject", dependencies=[Depends(require_gateway)])
+def reject_memory_candidate(
+    candidate_id: UUID,
+    body: VersionMemoryBody,
+    request: Request,
+    memory_ticket: str | None = Depends(_header),
+    service: MemoryService = Depends(get_memory_service),
+):
+    grant = _grant(request, _ticket(memory_ticket))
+    _matches(grant, "memory_update", memory_id=candidate_id, expected_version=body.expected_version)
+    context = _context(grant)
+    record = _call(lambda: service.reject_candidate(
+        context,
+        candidate_id=candidate_id,
+        expected_version=body.expected_version,
+    ))
+    return _public_candidate(record)

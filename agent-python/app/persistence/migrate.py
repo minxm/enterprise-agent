@@ -155,15 +155,48 @@ def assert_memory_authorization_ready(settings: Settings) -> None:
                 end,
                 to_regclass('agent.memory_item') is not null,
                 to_regclass('agent.memory_audit') is not null,
-                coalesce(consume.prosrc, '') like '%gen_random_uuid%'
+                coalesce(consume.prosrc, '') like '%gen_random_uuid%',
+                coalesce(claim.prosrc, '') like '%memory_confirm_user%'
             from (select 1) as probe
             left join pg_proc as consume
                 on consume.oid = to_regprocedure('auth.consume_grant(uuid,text)')
             left join pg_proc as context
                 on context.oid = to_regprocedure('auth.current_context()')
+            left join pg_proc as claim
+                on claim.oid = to_regprocedure(
+                    'auth.memory_claim_allowed(text,text,bool,bool,uuid,integer)'
+                )
             """
         ).fetchone()
         if row is None or not all(bool(item) for item in row):
+            raise RuntimeError("Memory 授权库未就绪")
+        candidate = connection.execute(
+            """
+            select
+                to_regclass('agent.memory_candidate') is not null,
+                exists (
+                    select 1
+                    from pg_catalog.pg_policy as policy
+                    join pg_catalog.pg_class as relation on relation.oid = policy.polrelid
+                    join pg_catalog.pg_namespace as namespace on namespace.oid = relation.relnamespace
+                    where namespace.nspname = 'agent'
+                      and relation.relname = 'memory_candidate'
+                      and policy.polname = 'memory_candidate_context_select'
+                ),
+                exists (
+                    select 1
+                    from pg_catalog.pg_policy as policy
+                    join pg_catalog.pg_class as relation on relation.oid = policy.polrelid
+                    join pg_catalog.pg_namespace as namespace on namespace.oid = relation.relnamespace
+                    where namespace.nspname = 'agent'
+                      and relation.relname = 'memory_candidate'
+                      and policy.polname = 'memory_candidate_context_insert'
+                      and coalesce(pg_get_expr(policy.polwithcheck, policy.polrelid), '')
+                          like '%memory_candidate_create_user%'
+                )
+            """
+        ).fetchone()
+        if candidate is None or candidate[0] is not True or candidate[1] is not True or candidate[2] is not True:
             raise RuntimeError("Memory 授权库未就绪")
         logger.info(
             "memory authorization schema 兼容 separate=%s",

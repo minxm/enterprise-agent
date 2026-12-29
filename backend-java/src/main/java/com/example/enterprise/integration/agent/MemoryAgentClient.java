@@ -1,5 +1,9 @@
 package com.example.enterprise.integration.agent;
 
+import com.example.enterprise.agentgateway.ConfirmCandidatePayload;
+import com.example.enterprise.agentgateway.ExtractMemoryPayload;
+import com.example.enterprise.agentgateway.MemoryCandidatePage;
+import com.example.enterprise.agentgateway.MemoryCandidateView;
 import com.example.enterprise.agentgateway.MemoryPage;
 import com.example.enterprise.agentgateway.MemoryView;
 import com.example.enterprise.common.request.RequestIds;
@@ -39,6 +43,7 @@ public class MemoryAgentClient {
     private static final String INTERNAL_TOKEN_HEADER = "X-Agent-Token";
 
     private final RestClient agentRestClient;
+    private final RestClient extractRestClient;
     private final AgentServiceProperties properties;
     private final MemoryTicketStore tickets;
     private final MemoryAuthorizationMode mode;
@@ -47,22 +52,39 @@ public class MemoryAgentClient {
     @Autowired
     public MemoryAgentClient(
             @Qualifier("agentRestClient") RestClient agentRestClient,
+            @Qualifier("agentStreamRestClient") RestClient agentStreamRestClient,
             AgentServiceProperties properties,
             MemoryAuthorizationProperties authorization,
             MemoryTicketStore tickets,
             ObjectProvider<AuthorizationGrantWriter> grants) {
-        this(agentRestClient, properties, tickets, authorization.getAuthorizationMode(), grants.getIfAvailable());
+        this(
+                agentRestClient,
+                agentStreamRestClient,
+                properties,
+                tickets,
+                authorization.getAuthorizationMode(),
+                grants.getIfAvailable());
     }
 
     public MemoryAgentClient(
             RestClient agentRestClient,
             AgentServiceProperties properties,
             MemoryTicketStore tickets) {
-        this(agentRestClient, properties, tickets, MemoryAuthorizationMode.LEGACY, null);
+        this(agentRestClient, agentRestClient, properties, tickets, MemoryAuthorizationMode.LEGACY, null);
     }
 
     public MemoryAgentClient(
             RestClient agentRestClient,
+            AgentServiceProperties properties,
+            MemoryTicketStore tickets,
+            MemoryAuthorizationMode mode,
+            AuthorizationGrantWriter grants) {
+        this(agentRestClient, agentRestClient, properties, tickets, mode, grants);
+    }
+
+    public MemoryAgentClient(
+            RestClient agentRestClient,
+            RestClient extractRestClient,
             AgentServiceProperties properties,
             MemoryTicketStore tickets,
             MemoryAuthorizationMode mode,
@@ -74,6 +96,7 @@ public class MemoryAgentClient {
             throw new IllegalStateException("grant 模式缺少 AuthorizationGrantWriter，不能回退旧授权");
         }
         this.agentRestClient = agentRestClient;
+        this.extractRestClient = extractRestClient == null ? agentRestClient : extractRestClient;
         this.properties = properties;
         this.tickets = tickets;
         this.mode = mode;
@@ -274,6 +297,187 @@ public class MemoryAgentClient {
         }
     }
 
+    public MemoryCandidatePage listCandidates(
+            UUID tenantId,
+            UUID actorId,
+            boolean allowTenantRead,
+            boolean allowTenantWrite,
+            String scope) {
+        String action;
+        String boundScope;
+        boolean read;
+        if ("tenant".equals(scope)) {
+            if (!allowTenantRead) {
+                throw new AgentServiceException(HttpStatus.FORBIDDEN, "无权读取租户记忆");
+            }
+            action = MemoryTicketStore.ACTION_LIST_TENANT;
+            boundScope = "tenant";
+            read = true;
+        } else if ("user".equals(scope)) {
+            action = MemoryTicketStore.ACTION_LIST_USER;
+            boundScope = "user";
+            read = false;
+        } else if (scope == null && allowTenantRead) {
+            action = MemoryTicketStore.ACTION_LIST_VISIBLE;
+            boundScope = null;
+            read = true;
+        } else if (scope == null) {
+            action = MemoryTicketStore.ACTION_LIST_USER;
+            boundScope = "user";
+            read = false;
+        } else {
+            throw new AgentServiceException(HttpStatus.BAD_REQUEST, "请求参数不合法");
+        }
+        String ticket = openTicket(tenantId, actorId, action, boundScope, read, false, null, null);
+        try {
+            String queryScope = boundScope;
+            return exchange(
+                    "GET",
+                    "/internal/v1/memory-candidates",
+                    null,
+                    builder -> builder.queryParamIfPresent("scope", optional(queryScope)),
+                    ticket,
+                    MemoryCandidatePage.class);
+        } finally {
+            revokeQuietly(ticket);
+        }
+    }
+
+    public MemoryCandidateView getCandidate(
+            UUID tenantId,
+            UUID actorId,
+            boolean allowTenantRead,
+            boolean allowTenantWrite,
+            UUID candidateId) {
+        String ticket = openTicket(
+                tenantId,
+                actorId,
+                MemoryTicketStore.ACTION_GET,
+                null,
+                allowTenantRead,
+                allowTenantWrite,
+                candidateId,
+                null);
+        try {
+            return exchange(
+                    "GET",
+                    "/internal/v1/memory-candidates/" + candidateId,
+                    null,
+                    null,
+                    ticket,
+                    MemoryCandidateView.class);
+        } finally {
+            revokeQuietly(ticket);
+        }
+    }
+
+    public MemoryCandidatePage extract(
+            UUID tenantId,
+            UUID actorId,
+            boolean allowTenantRead,
+            boolean allowTenantWrite,
+            String scope,
+            ExtractMemoryPayload payload) {
+        String action;
+        boolean read;
+        boolean write;
+        if ("user".equals(scope)) {
+            action = MemoryTicketStore.ACTION_CANDIDATE_CREATE_USER;
+            read = false;
+            write = false;
+        } else if ("tenant".equals(scope)) {
+            if (!allowTenantWrite) {
+                throw new AgentServiceException(HttpStatus.FORBIDDEN, "无权管理租户记忆");
+            }
+            action = MemoryTicketStore.ACTION_CANDIDATE_CREATE_TENANT;
+            read = allowTenantRead;
+            write = true;
+        } else {
+            throw new AgentServiceException(HttpStatus.BAD_REQUEST, "请求参数不合法");
+        }
+        String ticket = openTicket(tenantId, actorId, action, scope, read, write, null, null);
+        try {
+            return exchange(
+                    extractRestClient,
+                    "POST",
+                    "/internal/v1/memory-candidates/extract",
+                    payload,
+                    null,
+                    ticket,
+                    MemoryCandidatePage.class);
+        } finally {
+            revokeQuietly(ticket);
+        }
+    }
+
+    public MemoryView confirmCandidate(
+            UUID tenantId,
+            UUID actorId,
+            boolean allowTenantRead,
+            boolean allowTenantWrite,
+            MemoryCandidateView candidate,
+            int expectedVersion,
+            String content) {
+        String action;
+        boolean read;
+        boolean write;
+        if ("user".equals(candidate.scope())) {
+            action = MemoryTicketStore.ACTION_CONFIRM_USER;
+            read = false;
+            write = false;
+        } else if ("tenant".equals(candidate.scope())) {
+            if (!allowTenantWrite) {
+                throw new AgentServiceException(HttpStatus.FORBIDDEN, "无权管理租户记忆");
+            }
+            action = MemoryTicketStore.ACTION_CONFIRM_TENANT;
+            read = allowTenantRead;
+            write = true;
+        } else {
+            throw new AgentServiceException(HttpStatus.BAD_REQUEST, "请求参数不合法");
+        }
+        String ticket = openTicket(
+                tenantId, actorId, action, candidate.scope(), read, write, candidate.id(), expectedVersion);
+        try {
+            return exchange(
+                    "POST",
+                    "/internal/v1/memory-candidates/" + candidate.id() + "/confirm",
+                    new ConfirmCandidatePayload(expectedVersion, content),
+                    null,
+                    ticket,
+                    MemoryView.class);
+        } finally {
+            revokeQuietly(ticket);
+        }
+    }
+
+    public MemoryCandidateView rejectCandidate(
+            UUID tenantId,
+            UUID actorId,
+            boolean allowTenantRead,
+            boolean allowTenantWrite,
+            UUID candidateId,
+            int expectedVersion) {
+        String ticket = mutationTicket(
+                tenantId,
+                actorId,
+                MemoryTicketStore.ACTION_UPDATE,
+                allowTenantRead,
+                allowTenantWrite,
+                candidateId,
+                expectedVersion);
+        try {
+            return exchange(
+                    "POST",
+                    "/internal/v1/memory-candidates/" + candidateId + "/reject",
+                    new MemoryVersionPayload(expectedVersion),
+                    null,
+                    ticket,
+                    MemoryCandidateView.class);
+        } finally {
+            revokeQuietly(ticket);
+        }
+    }
+
     private String mutationTicket(
             UUID tenantId,
             UUID actorId,
@@ -328,9 +532,20 @@ public class MemoryAgentClient {
             java.util.function.Function<UriBuilder, UriBuilder> query,
             String memoryTicket,
             Class<T> type) {
+        return exchange(agentRestClient, method, path, body, query, memoryTicket, type);
+    }
+
+    private <T> T exchange(
+            RestClient client,
+            String method,
+            String path,
+            Object body,
+            java.util.function.Function<UriBuilder, UriBuilder> query,
+            String memoryTicket,
+            Class<T> type) {
         String token = InternalTokenAuthenticator.outboundCurrent(properties);
         try {
-            var spec = agentRestClient.method(org.springframework.http.HttpMethod.valueOf(method))
+            var spec = client.method(org.springframework.http.HttpMethod.valueOf(method))
                     .uri(builder -> {
                         builder.path(path);
                         if (query != null) {

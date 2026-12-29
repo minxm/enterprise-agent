@@ -88,7 +88,7 @@ Python 依赖只放在 `agent-python/pyproject.toml`，虚拟环境只属于这�
 | `app/tools` | 模型工具的白名单与入参校验 |
 | `app/clients/java_backend` | 唯一的业务系统客户端 |
 | `app/rag` | 解析、切分、嵌入、pgvector 读写。由 `rag_node` 和入库接口调用 |
-| `app/memory` | 长期记忆的写入与读取 |
+| `app/memory` | 长期记忆的写入、候选确认与读取 |
 | `app/persistence` | `agent` schema 连接、迁移、checkpoint |
 | `app/models` | OpenAI 兼容聊天与嵌入。供应商待确认 |
 | `app/observability` | 结构化日志和运行异常。LangSmith 默认不启用 |

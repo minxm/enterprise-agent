@@ -71,6 +71,25 @@ class MemoryTicketStoreTest {
     }
 
     @Test
+    void candidateCreateDoesNotBindAMemoryAndConfirmMustBindTheCandidate() {
+        MemoryTicketStore store = MemoryTicketStores.memory();
+        String created = store.issue(
+                TENANT, ACTOR, MemoryTicketStore.ACTION_CANDIDATE_CREATE_USER, "user", false, false, null, null);
+        Claim create = store.consume(created).orElseThrow();
+        assertEquals(MemoryTicketStore.ACTION_CANDIDATE_CREATE_USER, create.action());
+        assertEquals(null, create.memoryId());
+        String confirmed = store.issue(
+                TENANT, ACTOR, MemoryTicketStore.ACTION_CONFIRM_USER, "user", false, false, MEMORY, 1);
+        Claim confirm = store.consume(confirmed).orElseThrow();
+        assertEquals(MEMORY, confirm.memoryId());
+        assertEquals(1, confirm.expectedVersion());
+        assertThrows(IllegalArgumentException.class, () -> store.issue(
+                TENANT, ACTOR, MemoryTicketStore.ACTION_CONFIRM_USER, "user", false, false, null, null));
+        assertThrows(IllegalArgumentException.class, () -> store.issue(
+                TENANT, ACTOR, MemoryTicketStore.ACTION_CANDIDATE_CREATE_USER, "user", false, false, MEMORY, 1));
+    }
+
+    @Test
     void expiredAndMalformedTicketsAreEmpty() {
         MutableClock clock = new MutableClock(Instant.parse("2026-11-25T08:00:00Z"));
         MemoryTicketCommands commands = new MemoryTicketCommands(clock);

@@ -426,30 +426,22 @@ checkpoint 表由 `langgraph-checkpoint-postgres` 的 `PostgresSaver.setup()` �
 | 用户可见消息 `chat_message` | business | 与会话相同 | Java | 界面上的用户说明、报告说明、审批后的结束说明 |
 | checkpoint | agent，库管表 | 与线程相同，进程崩溃后可恢复 | LangGraph | 节点中间状态、模型上下文、中断点 |
 | 执行记录 `agent_run` / `agent_step` / `tool_invocation` | agent | 按次运行保留 | Python | 幂等、排障、和业务审计用 `trace_id` 对账 |
-| 长期记忆 `memory_item` | agent | 跨会话保留，直到被明确删除 | Python，且仅当 Java 在 resume 时允许 | 租户审核口径，供下一次提示词参考 |
+| 长期记忆 `memory_item` | agent | 跨会话保留，直到被明确删除 | Python，且仅在用户显式保存或确认候选之后 | 个人和企业偏好，供知识问答和合同审查召回 |
+| 记忆候选 `memory_candidate` | agent | 待确认期间保留，确认或拒绝后清空正文 | Python，仅在用户发起提取之后 | 模型提取结果，确认前不可召回 |
 
 一次正常审批在 `chat_message` 里留下三条：提交时的用户消息、中断前的报告说明、恢复后的结束说明。token 增量不入库。
 
 `waiting_human` 期间不插入新的用户消息。
 
-`memory_item`
+`memory_item` 以 `agent-python/migrations/005_memory.sql` 为准。范围是 `user` 或 `tenant`。个人记忆必须带 `user_id`，企业记忆的 `user_id` 为空。正式记忆来源是 `user_explicit`，没有向量列。
 
-| 列 | 约束 |
-| --- | --- |
-| `id` | 主键 |
-| `tenant_id` | 非空 |
-| `scope` | 第一阶段只有 `tenant` |
-| `content` | 非空 |
-| `source_run_id` | 非空 |
-| `created_at` | 非空 |
+`memory_candidate` 以 `agent-python/migrations/010_memory_candidate.sql` 为准。模型提取只能插入 `pending` 候选。确认后才写入 `memory_item`，候选正文清空。待确认和已拒绝候选不会被召回。
 
-第一阶段没有 `user_id`，也没有 `embedding`。记忆是否按用户区分、是否向量化，待确认。
+写入正式记忆的条件：
 
-写入条件同时满足才插入：
-
-1. 对应审批任务已经是 `approved` 或 `rejected`
-2. Java 的 resume 请求明确允许写入记忆
-3. 内容是口径短句，不是合同正文，也不是审批结论的复制
+1. 用户显式保存，或用户确认一条属于自己可见范围的候选
+2. 内容是偏好、格式、工作范围或组织习惯，不是合同事实或密钥
+3. 企业记忆写入还需要 `memory:manage_tenant`
 
 读取记忆时必须带当前 `tenant_id`。记忆与合同主数据或检索摘录冲突时，提示词要求模型采用后者。记忆不参与权限判断。
 

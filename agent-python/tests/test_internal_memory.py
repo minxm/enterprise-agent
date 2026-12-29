@@ -579,6 +579,48 @@ def test_redeem_parses_only_the_java_claim(monkeypatch):
         raise AssertionError("widened grant")
     widened.close()
 
+    def confirm_claim(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"data": {
+            "tenantId": str(TENANT),
+            "actorId": str(ACTOR),
+            "action": "memory_confirm_user",
+            "scope": "user",
+            "allowTenantRead": False,
+            "allowTenantWrite": False,
+            "memoryId": str(MEMORY),
+            "expectedVersion": 1,
+        }})
+
+    confirm_client = JavaBackendClient("http://java.test", TOKEN, transport=httpx.MockTransport(confirm_claim))
+    confirm_grant = confirm_client.redeem_memory_ticket("ticket-value-not-logged-0123456789")
+    assert confirm_grant.action == "memory_confirm_user"
+    assert confirm_grant.memory_id == MEMORY
+    assert confirm_grant.expected_version == 1
+    confirm_client.close()
+
+    def unbound_confirm(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"data": {
+            "tenantId": str(TENANT),
+            "actorId": str(ACTOR),
+            "action": "memory_confirm_user",
+            "scope": "user",
+            "allowTenantRead": False,
+            "allowTenantWrite": False,
+            "memoryId": None,
+            "expectedVersion": None,
+        }})
+
+    unbound = JavaBackendClient("http://java.test", TOKEN, transport=httpx.MockTransport(unbound_confirm))
+    try:
+        unbound.redeem_memory_ticket("ticket-value-not-logged-0123456789")
+    except JavaBackendError as exc:
+        assert exc.code == "unauthorized"
+    else:
+        raise AssertionError("unbound confirm grant")
+    unbound.close()
+
 
 def _app(service: RecordingMemory, grants: object) -> FastAPI:
     app = FastAPI()

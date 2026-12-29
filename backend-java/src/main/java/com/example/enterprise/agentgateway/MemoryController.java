@@ -5,10 +5,13 @@ import com.example.enterprise.common.response.ApiResponse;
 import com.example.enterprise.identity.IdentityException;
 import com.example.enterprise.identity.IdentityService;
 import com.example.enterprise.identity.TenantContext;
+import com.example.enterprise.integration.agent.AgentClient;
 import com.example.enterprise.integration.agent.MemoryAgentClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Validator;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.context.annotation.Profile;
@@ -38,16 +41,19 @@ public class MemoryController {
     private final IdentityService identity;
     private final AgentConversationService conversations;
     private final MemoryAgentClient memories;
+    private final AgentClient agentClient;
     private final Validator validator;
 
     public MemoryController(
             IdentityService identity,
             AgentConversationService conversations,
             MemoryAgentClient memories,
+            AgentClient agentClient,
             Validator validator) {
         this.identity = identity;
         this.conversations = conversations;
         this.memories = memories;
+        this.agentClient = agentClient;
         this.validator = validator;
     }
 
@@ -106,6 +112,99 @@ public class MemoryController {
                 memoryType,
                 status,
                 includeExpired));
+    }
+
+    @GetMapping("/candidates")
+    public ApiResponse<MemoryCandidatePage> listCandidates(
+            HttpServletRequest request,
+            @RequestParam(required = false) String scope) {
+        rejectUnknown(request, Set.of("scope"));
+        AuthenticatedUser user = currentUser();
+        UUID tenantId = TenantContext.require();
+        Grants grants = grants(user.userId());
+        if ("tenant".equals(scope) && !grants.read()) {
+            throw new IdentityException(HttpStatus.FORBIDDEN, "无权读取租户记忆");
+        }
+        String effectiveScope = scope;
+        if (effectiveScope == null && !grants.read()) {
+            effectiveScope = "user";
+        }
+        return ApiResponse.success(memories.listCandidates(
+                tenantId, user.userId(), grants.read(), grants.write(), effectiveScope));
+    }
+
+    @PostMapping("/extract")
+    public ApiResponse<MemoryCandidatePage> extract(@RequestBody JsonNode body) {
+        ExtractMemoryRequest request = StrictJson.read(body, ExtractMemoryRequest.class, validator);
+        AuthenticatedUser user = currentUser();
+        UUID tenantId = TenantContext.require();
+        Grants grants = grants(user.userId());
+        if ("tenant".equals(request.scope()) && !grants.write()) {
+            throw new IdentityException(HttpStatus.FORBIDDEN, "无权管理租户记忆");
+        }
+        conversations.requireOwned(tenantId, user.userId(), request.conversationId());
+        List<HistoryMessage> history = agentClient.readKnowledgeQaHistory(
+                tenantId, user.userId(), request.conversationId(), grants.read());
+        List<ExtractTurn> messages = extractTurns(history);
+        if (messages.isEmpty()) {
+            throw new IdentityException(HttpStatus.BAD_REQUEST, "请求参数不合法");
+        }
+        return ApiResponse.success(memories.extract(
+                tenantId,
+                user.userId(),
+                grants.read(),
+                grants.write(),
+                request.scope(),
+                new ExtractMemoryPayload(request.scope(), request.conversationId(), messages)));
+    }
+
+    @PostMapping("/candidates/{candidateId}/confirm")
+    public ApiResponse<MemoryView> confirmCandidate(
+            @PathVariable UUID candidateId,
+            @RequestBody JsonNode body) {
+        ConfirmCandidateRequest request = StrictJson.read(body, ConfirmCandidateRequest.class, validator);
+        AuthenticatedUser user = currentUser();
+        UUID tenantId = TenantContext.require();
+        Grants grants = grants(user.userId());
+        MemoryCandidateView candidate = memories.getCandidate(
+                tenantId, user.userId(), grants.read(), grants.write(), candidateId);
+        if ("tenant".equals(candidate.scope()) && !grants.write()) {
+            throw new IdentityException(HttpStatus.FORBIDDEN, "无权管理租户记忆");
+        }
+        String content = request.content() == null ? null : request.content().strip();
+        if (content != null && content.isEmpty()) {
+            throw new IdentityException(HttpStatus.BAD_REQUEST, "请求参数不合法");
+        }
+        return ApiResponse.success(memories.confirmCandidate(
+                tenantId,
+                user.userId(),
+                grants.read(),
+                grants.write(),
+                candidate,
+                request.expectedVersion(),
+                content));
+    }
+
+    @PostMapping("/candidates/{candidateId}/reject")
+    public ApiResponse<MemoryCandidateView> rejectCandidate(
+            @PathVariable UUID candidateId,
+            @RequestBody JsonNode body) {
+        MemoryVersionRequest request = StrictJson.read(body, MemoryVersionRequest.class, validator);
+        AuthenticatedUser user = currentUser();
+        UUID tenantId = TenantContext.require();
+        Grants grants = grants(user.userId());
+        MemoryCandidateView candidate = memories.getCandidate(
+                tenantId, user.userId(), grants.read(), grants.write(), candidateId);
+        if ("tenant".equals(candidate.scope()) && !grants.write()) {
+            throw new IdentityException(HttpStatus.FORBIDDEN, "无权管理租户记忆");
+        }
+        return ApiResponse.success(memories.rejectCandidate(
+                tenantId,
+                user.userId(),
+                grants.read(),
+                grants.write(),
+                candidateId,
+                request.expectedVersion()));
     }
 
     @GetMapping("/{memoryId}")
@@ -195,6 +294,31 @@ public class MemoryController {
             throw new IdentityException(HttpStatus.UNAUTHORIZED, "未认证");
         }
         return user;
+    }
+
+    private static List<ExtractTurn> extractTurns(List<HistoryMessage> history) {
+        List<ExtractTurn> messages = new ArrayList<>();
+        if (history == null) {
+            return messages;
+        }
+        for (HistoryMessage message : history) {
+            if (message == null || message.content() == null) {
+                continue;
+            }
+            String role = message.role();
+            String content = message.content().strip();
+            if ((!"user".equals(role) && !"assistant".equals(role)) || content.isEmpty()) {
+                continue;
+            }
+            if (content.length() > 4000) {
+                content = content.substring(0, 4000);
+            }
+            messages.add(new ExtractTurn(role, content));
+            if (messages.size() == 20) {
+                break;
+            }
+        }
+        return messages;
     }
 
     private record Grants(boolean read, boolean write) {

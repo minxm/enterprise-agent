@@ -33,6 +33,10 @@ public class MemoryTicketStore {
 
     public static final String ACTION_CREATE_USER = "memory_create_user";
     public static final String ACTION_CREATE_TENANT = "memory_create_tenant";
+    public static final String ACTION_CANDIDATE_CREATE_USER = "memory_candidate_create_user";
+    public static final String ACTION_CANDIDATE_CREATE_TENANT = "memory_candidate_create_tenant";
+    public static final String ACTION_CONFIRM_USER = "memory_confirm_user";
+    public static final String ACTION_CONFIRM_TENANT = "memory_confirm_tenant";
     public static final String ACTION_LIST_USER = "memory_list_user";
     public static final String ACTION_LIST_TENANT = "memory_list_tenant";
     public static final String ACTION_LIST_VISIBLE = "memory_list_visible";
@@ -49,6 +53,10 @@ public class MemoryTicketStore {
     private static final Set<String> ACTIONS = Set.of(
             ACTION_CREATE_USER,
             ACTION_CREATE_TENANT,
+            ACTION_CANDIDATE_CREATE_USER,
+            ACTION_CANDIDATE_CREATE_TENANT,
+            ACTION_CONFIRM_USER,
+            ACTION_CONFIRM_TENANT,
             ACTION_LIST_USER,
             ACTION_LIST_TENANT,
             ACTION_LIST_VISIBLE,
@@ -281,9 +289,13 @@ public class MemoryTicketStore {
         boolean noVersion = expectedVersion == null;
         boolean versionOk = expectedVersion != null && expectedVersion >= 1;
         boolean valid = switch (action) {
-            case ACTION_CREATE_USER, ACTION_LIST_USER ->
+            case ACTION_CREATE_USER, ACTION_CANDIDATE_CREATE_USER, ACTION_LIST_USER ->
                     userScope && !allowTenantRead && !allowTenantWrite && noMemory && noVersion;
-            case ACTION_CREATE_TENANT -> tenantScope && allowTenantWrite && noMemory && noVersion;
+            case ACTION_CREATE_TENANT, ACTION_CANDIDATE_CREATE_TENANT ->
+                    tenantScope && allowTenantWrite && noMemory && noVersion;
+            case ACTION_CONFIRM_USER ->
+                    userScope && !allowTenantRead && !allowTenantWrite && memoryId != null && versionOk;
+            case ACTION_CONFIRM_TENANT -> tenantScope && allowTenantWrite && memoryId != null && versionOk;
             case ACTION_LIST_TENANT -> tenantScope && allowTenantRead && !allowTenantWrite && noMemory && noVersion;
             case ACTION_LIST_VISIBLE -> noScope && allowTenantRead && !allowTenantWrite && noMemory && noVersion;
             case ACTION_GET -> noScope && memoryId != null && noVersion;

@@ -30,6 +30,10 @@ public final class AuthorizationGrantWriter {
     static final Set<String> MEMORY_ACTIONS = Set.of(
             "memory_create_user",
             "memory_create_tenant",
+            "memory_candidate_create_user",
+            "memory_candidate_create_tenant",
+            "memory_confirm_user",
+            "memory_confirm_tenant",
             "memory_list_user",
             "memory_list_tenant",
             "memory_list_visible",
@@ -161,9 +165,15 @@ public final class AuthorizationGrantWriter {
         boolean noVersion = grant.expectedVersion() == null;
         boolean versionOk = grant.expectedVersion() != null && grant.expectedVersion() >= 1;
         boolean valid = switch (grant.action()) {
-            case "memory_create_user", "memory_list_user" ->
+            case "memory_create_user", "memory_candidate_create_user", "memory_list_user" ->
                     userScope && !grant.allowTenantRead() && !grant.allowTenantWrite() && noMemory && noVersion;
-            case "memory_create_tenant" -> tenantScope && grant.allowTenantWrite() && noMemory && noVersion;
+            case "memory_create_tenant", "memory_candidate_create_tenant" ->
+                    tenantScope && grant.allowTenantWrite() && noMemory && noVersion;
+            case "memory_confirm_user" ->
+                    userScope && !grant.allowTenantRead() && !grant.allowTenantWrite()
+                            && grant.memoryId() != null && versionOk;
+            case "memory_confirm_tenant" ->
+                    tenantScope && grant.allowTenantWrite() && grant.memoryId() != null && versionOk;
             case "memory_list_tenant" ->
                     tenantScope && grant.allowTenantRead() && !grant.allowTenantWrite() && noMemory && noVersion;
             case "memory_list_visible" ->

@@ -3,12 +3,19 @@ import { commitArchive, commitDelete, commitMemory } from '../memory/actions';
 import { EMPTY_MEMORY_FILTER, type MemoryView } from '../memory/catalog';
 import {
   MEMORIES_PATH,
+  MEMORY_CANDIDATES_PATH,
+  MEMORY_EXTRACT_PATH,
   archiveMemory,
   archiveMemoryPath,
   createMemory,
+  confirmMemoryCandidate,
   deleteMemory,
+  extractMemoryCandidates,
   fetchMemories,
+  fetchMemory,
+  fetchMemoryCandidates,
   memoryPath,
+  rejectMemoryCandidate,
   updateMemory,
 } from './memories';
 import { RequestError, request } from './request';
@@ -51,6 +58,9 @@ describe('memory java client', () => {
     expect(MEMORIES_PATH).toBe('/api/v1/agent/memories');
     expect(MEMORIES_PATH).not.toContain('/internal/');
     expect(MEMORIES_PATH).not.toContain('8000');
+    get.mockResolvedValue(ok(memory));
+    await expect(fetchMemory(memory.id)).resolves.toEqual(memory);
+    expect(get).toHaveBeenCalledWith(memoryPath(memory.id));
   });
 
   it('returns an empty list when Java has no items', async () => {
@@ -128,5 +138,45 @@ describe('memory java client', () => {
 
     vi.spyOn(request, 'post').mockRejectedValueOnce(new RequestError('Agent 服务不可用', 503));
     await expect(archiveMemory(memory)).rejects.toMatchObject({ status: 503, message: 'Agent 服务不可用' });
+  });
+
+  it('extracts candidates through Java and confirms only after the user agrees', async () => {
+    const candidate = {
+      id: memory.id,
+      scope: 'user',
+      memoryType: 'preference',
+      content: '以后优先使用表格',
+      source: 'model_extract',
+      status: 'pending',
+      version: 1,
+    };
+    const get = vi.spyOn(request, 'get').mockResolvedValue(ok({ items: [candidate] }));
+    const post = vi.spyOn(request, 'post').mockResolvedValueOnce(ok({ items: [candidate] })).mockResolvedValueOnce(
+      ok({ ...memory, version: 1 }),
+    );
+
+    await expect(fetchMemoryCandidates('user')).resolves.toEqual([candidate]);
+    expect(get).toHaveBeenCalledWith(MEMORY_CANDIDATES_PATH, { params: { scope: 'user' } });
+    await expect(extractMemoryCandidates(memory.id, 'user')).resolves.toEqual([candidate]);
+    expect(post).toHaveBeenCalledWith(MEMORY_EXTRACT_PATH, { conversationId: memory.id, scope: 'user' });
+    await expect(confirmMemoryCandidate(candidate, '以后优先使用表格')).resolves.toMatchObject({ source: 'user_explicit' });
+    expect(MEMORY_EXTRACT_PATH).toBe('/api/v1/agent/memories/extract');
+    expect(MEMORY_CANDIDATES_PATH).not.toContain('/internal/');
+  });
+
+  it('rejects a candidate without writing a formal memory', async () => {
+    const candidate = {
+      id: memory.id,
+      scope: 'user',
+      memoryType: 'preference',
+      content: '以后优先使用表格',
+      source: 'model_extract',
+      status: 'pending',
+      version: 1,
+    };
+    const post = vi.spyOn(request, 'post').mockResolvedValue(ok({ ...candidate, status: 'rejected', content: '' }));
+
+    await expect(rejectMemoryCandidate(candidate)).resolves.toMatchObject({ status: 'rejected', content: '' });
+    expect(post).toHaveBeenCalledWith(`${MEMORY_CANDIDATES_PATH}/${candidate.id}/reject`, { expectedVersion: 1 });
   });
 });

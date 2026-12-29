@@ -204,6 +204,34 @@ class MemoryAgentClientTest {
     }
 
     @Test
+    void extractAndConfirmIssueSeparateBoundClaims() throws Exception {
+        server.enqueue(json(200, """
+                {"items":[{"id":"%s","scope":"user","memory_type":"preference","content":"以后优先使用表格","source":"model_extract","source_conversation_id":null,"status":"pending","created_at":"%s","updated_at":"%s","version":1}]}
+                """.formatted(MEMORY, Instant.parse("2026-01-02T00:00:00Z"), Instant.parse("2026-01-02T00:00:00Z"))));
+        var extracted = client().extract(
+                TENANT,
+                ACTOR,
+                false,
+                false,
+                "user",
+                new com.example.enterprise.agentgateway.ExtractMemoryPayload(
+                        "user",
+                        MEMORY,
+                        java.util.List.of(new com.example.enterprise.agentgateway.ExtractTurn("user", "以后优先使用表格"))));
+        assertThat(extracted.items()).hasSize(1);
+        assertThat(tickets.issuedClaim()).contains("memory_candidate_create_user").doesNotContain(MEMORY.toString());
+
+        tickets.reset();
+        server.enqueue(json(200, view("user", "以后优先使用表格")));
+        var candidate = extracted.items().get(0);
+        client().confirmCandidate(TENANT, ACTOR, false, false, candidate, 1, "以后优先使用表格");
+        assertThat(tickets.issuedClaim())
+                .contains("memory_confirm_user")
+                .contains(MEMORY.toString())
+                .contains("|1|");
+    }
+
+    @Test
     void grantModeRefusesToStartWithoutAWriter() {
         AgentServiceProperties properties = new AgentServiceProperties();
         properties.setBaseUrl("http://127.0.0.1");

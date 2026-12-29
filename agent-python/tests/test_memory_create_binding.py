@@ -426,5 +426,5 @@ def test_binding_migration_matches_004_and_006_and_does_not_edit_006():
     assert "PERFORM auth.mark_request_consumed" in restored
     assert "PERFORM auth.mark_request_consumed" in original_function
     service = (ROOT / "agent-python" / "app" / "memory" / "service.py").read_text(encoding="utf-8")
-    assert service.count("returning {_COLUMNS}") == 5
+    assert service.count("returning {_COLUMNS}") == 7
     assert "returning id, content_sha256" in service

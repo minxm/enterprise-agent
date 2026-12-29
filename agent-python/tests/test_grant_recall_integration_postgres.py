@@ -150,6 +150,9 @@ def grant_db():
     except psycopg.OperationalError as exc:
         pytest.fail(f"隔离库连接失败: {exc.__class__.__name__}")
     admin = _conninfo(env, env["POSTGRES_ADMIN_USER"], env["POSTGRES_ADMIN_PASSWORD"])
+    from grant_candidate_auth import apply_isolated_candidate_confirm_grant
+
+    apply_isolated_candidate_confirm_grant(admin, env["POSTGRES_DB"], int(env["POSTGRES_PORT"]))
     with Connection.connect(admin, autocommit=True, application_name="day105-grant-admin") as probe:
         ready = probe.execute("select to_regprocedure('auth.consume_grant(uuid,text)') is not null").fetchone()
         if not ready or ready[0] is not True:
@@ -227,10 +230,22 @@ def test_auth_schema_is_phase1_and_memory_rls_stays_on_guc(grant_db):
             join pg_class relation on relation.oid = policy.polrelid
             join pg_namespace namespace on namespace.oid = relation.relnamespace
             where namespace.nspname = 'agent'
+              and relation.relname in ('memory_item', 'memory_audit')
               and (
                     coalesce(pg_get_expr(policy.polqual, policy.polrelid), '')
                     || coalesce(pg_get_expr(policy.polwithcheck, policy.polrelid), '')
                   ) ilike '%auth.current_context%'
+            """
+        ).fetchone()
+        candidate_context = admin.execute(
+            """
+            select count(*)
+            from pg_policy policy
+            join pg_class relation on relation.oid = policy.polrelid
+            join pg_namespace namespace on namespace.oid = relation.relnamespace
+            where namespace.nspname = 'agent'
+              and relation.relname = 'memory_candidate'
+              and policy.polname = 'memory_candidate_context_select'
             """
         ).fetchone()
     assert row[0] == "it_day105"
@@ -251,6 +266,7 @@ def test_auth_schema_is_phase1_and_memory_rls_stays_on_guc(grant_db):
     assert "app.tenant_id" in expressions
     assert "auth.current_context" not in expressions
     assert auth_policies[0] == 0
+    assert candidate_context[0] == 1
     EVIDENCE["schema"] = {
         "database": row[0],
         "system_identifier": row[1],
@@ -259,8 +275,8 @@ def test_auth_schema_is_phase1_and_memory_rls_stays_on_guc(grant_db):
         "consume_security_definer": True,
         "client_port": 55610,
         "memory_policies_reference_auth_context": 0,
-        "applied_auth_scripts": ["001", "002", "003", "004", "005", "010"],
-        "not_applied_auth_scripts": ["006", "007", "009"],
+        "applied_auth_scripts": ["001", "002", "003", "004", "005", "010", "013"],
+        "not_applied_auth_scripts": ["006", "007", "009", "011"],
     }
 
 

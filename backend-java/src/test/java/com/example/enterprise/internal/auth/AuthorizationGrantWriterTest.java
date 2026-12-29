@@ -70,6 +70,14 @@ class AuthorizationGrantWriterTest {
                 new MemoryGrant("req-1", TENANT, ACTOR, "memory_create_tenant", null, "tenant", true, false, null, null, null, EXPIRES, PROOF)));
         assertThrows(IllegalArgumentException.class, () -> AuthorizationGrantWriter.validateMemory(
                 new MemoryGrant("req-1", TENANT, ACTOR, "memory_create_user", null, "user", false, false, null, null, null, EXPIRES, "short")));
+        AuthorizationGrantWriter.validateMemory(
+                new MemoryGrant("req-1", TENANT, ACTOR, "memory_candidate_create_user", null, "user", false, false, null, null, null, EXPIRES, PROOF));
+        AuthorizationGrantWriter.validateMemory(
+                new MemoryGrant("req-1", TENANT, ACTOR, "memory_confirm_user", null, "user", false, false, null, MEMORY, 1, EXPIRES, PROOF));
+        assertThrows(IllegalArgumentException.class, () -> AuthorizationGrantWriter.validateMemory(
+                new MemoryGrant("req-1", TENANT, ACTOR, "memory_confirm_user", null, "user", false, false, null, null, null, EXPIRES, PROOF)));
+        assertThrows(IllegalArgumentException.class, () -> AuthorizationGrantWriter.validateMemory(
+                new MemoryGrant("req-1", TENANT, ACTOR, "memory_candidate_create_user", null, "user", false, false, null, MEMORY, 1, EXPIRES, PROOF)));
         assertThrows(IllegalArgumentException.class, () -> AuthorizationGrantWriter.validateRun(
                 new RunGrant("req-1", TENANT, ACTOR, "knowledge_qa_stream", "  ", true, EXPIRES)));
     }

@@ -96,6 +96,10 @@ _KNOWLEDGE_ACTIONS = frozenset({"knowledge_qa_stream", "knowledge_qa_history"})
 _MEMORY_ACTIONS = frozenset({
     "memory_create_user",
     "memory_create_tenant",
+    "memory_candidate_create_user",
+    "memory_candidate_create_tenant",
+    "memory_confirm_user",
+    "memory_confirm_tenant",
     "memory_list_user",
     "memory_list_tenant",
     "memory_list_visible",
@@ -337,7 +341,7 @@ def _authorization_material(data: dict[str, Any]) -> tuple[UUID | None, str | No
 def _memory_grant_consistent(grant: MemoryGrant) -> bool:
     no_memory = grant.memory_id is None
     no_version = grant.expected_version is None
-    if grant.action in {"memory_create_user", "memory_list_user"}:
+    if grant.action in {"memory_create_user", "memory_candidate_create_user", "memory_list_user"}:
         return (
             grant.scope == "user"
             and not grant.allow_tenant_read
@@ -345,8 +349,23 @@ def _memory_grant_consistent(grant: MemoryGrant) -> bool:
             and no_memory
             and no_version
         )
-    if grant.action == "memory_create_tenant":
+    if grant.action in {"memory_create_tenant", "memory_candidate_create_tenant"}:
         return grant.scope == "tenant" and grant.allow_tenant_write and no_memory and no_version
+    if grant.action == "memory_confirm_user":
+        return (
+            grant.scope == "user"
+            and not grant.allow_tenant_read
+            and not grant.allow_tenant_write
+            and grant.memory_id is not None
+            and grant.expected_version is not None
+        )
+    if grant.action == "memory_confirm_tenant":
+        return (
+            grant.scope == "tenant"
+            and grant.allow_tenant_write
+            and grant.memory_id is not None
+            and grant.expected_version is not None
+        )
     if grant.action == "memory_list_tenant":
         return (
             grant.scope == "tenant"

@@ -383,8 +383,9 @@ def test_grant_startup_checks_the_memory_database_after_business_migrations(monk
 
 
 class _Catalog:
-    def __init__(self, row: tuple[object, ...]) -> None:
+    def __init__(self, row: tuple[object, ...], candidate: tuple[object, ...] = (True, True, True)) -> None:
         self.row = row
+        self.candidate = candidate
         self.closed = False
         self.queries: list[str] = []
 
@@ -398,6 +399,8 @@ class _Catalog:
             return (False,)
         if text == "select current_user":
             return ("agent_app",)
+        if "memory_candidate" in text:
+            return self.candidate
         return self.row
 
     def close(self) -> None:
@@ -428,7 +431,7 @@ def test_grant_check_rejects_a_database_without_consume_grant(monkeypatch):
 
 
 def test_grant_check_accepts_the_required_objects_without_printing_the_secret(monkeypatch):
-    catalog = _Catalog((True, True, True, True, True))
+    catalog = _Catalog((True, True, True, True, True, True))
 
     def connect(conninfo, **_kwargs):
         assert _dbname(conninfo) == "memorydb"
@@ -445,6 +448,27 @@ def test_grant_check_accepts_the_required_objects_without_printing_the_secret(mo
     )
     assert catalog.closed is True
     assert any("auth.consume_grant" in query and "auth.current_context" in query for query in catalog.queries)
+    assert any("memory_candidate_context_select" in query for query in catalog.queries)
+
+
+def test_grant_check_rejects_a_database_without_candidate_context_policies(monkeypatch):
+    catalog = _Catalog((True, True, True, True, True, True), candidate=(True, False, False))
+
+    def connect(conninfo, **_kwargs):
+        assert _dbname(conninfo) == "memorydb"
+        return catalog
+
+    monkeypatch.setattr(migrate.Connection, "connect", connect)
+    with pytest.raises(RuntimeError, match="Memory 授权库未就绪"):
+        migrate.assert_memory_authorization_ready(
+            _settings(
+                memory_authorization_mode="grant",
+                java_base_url="http://127.0.0.1:8080",
+                agent_internal_token="internal-token-value",
+                postgres_memory_db="memorydb",
+            )
+        )
+    assert catalog.closed is True
 
 
 def test_grant_connection_failure_hides_the_password(monkeypatch):
