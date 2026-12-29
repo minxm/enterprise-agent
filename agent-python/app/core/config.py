@@ -90,6 +90,8 @@ class Settings(BaseSettings):
     knowledge_qa_worker_join_seconds: float | None = None
     contract_review_model_enabled: bool = False
     contract_review_batch_chars: int = 6000
+    # Keep below Java's agent.service.multi-agent-read-timeout (150s).
+    contract_review_multi_agent_budget_seconds: float = 120
 
     @model_validator(mode="after")
     def _check_embedding_settings(self) -> "Settings":
@@ -208,6 +210,8 @@ class Settings(BaseSettings):
         batch = self.contract_review_batch_chars
         if type(batch) is not int or not 20 <= batch <= 12_000:
             raise ValueError("CONTRACT_REVIEW_BATCH_CHARS 必须在 20 到 12000 之间")
+        if not 5 <= float(self.contract_review_multi_agent_budget_seconds) <= 600:
+            raise ValueError("CONTRACT_REVIEW_MULTI_AGENT_BUDGET_SECONDS 必须在 5 到 600 之间")
 
     def _check_runtime_mode(self) -> None:
         self.build_version = str(self.build_version).strip()

@@ -40,6 +40,17 @@ public class AgentServiceProperties {
     @NotNull
     private Duration streamReadTimeout = Duration.ofSeconds(60);
 
+    @NotNull
+    private Duration multiAgentReadTimeout = Duration.ofSeconds(150);
+
+    public Duration getMultiAgentReadTimeout() {
+        return multiAgentReadTimeout;
+    }
+
+    public void setMultiAgentReadTimeout(Duration multiAgentReadTimeout) {
+        this.multiAgentReadTimeout = multiAgentReadTimeout;
+    }
+
     private String internalToken = "";
 
     private String internalTokenPrevious = "";

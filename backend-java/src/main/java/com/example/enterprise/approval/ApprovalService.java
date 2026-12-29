@@ -27,6 +27,9 @@ public class ApprovalService {
 
     static final String SUBMIT = "contract:submit";
     static final String DECIDE = "approval:decide";
+    static final String SINGLE = "single";
+    /** Stored in the insert-only approval.create audit detail, written in the same transaction. */
+    static final String MULTI_AGENT = "multi_agent";
 
     private final ApprovalStore store;
     private final TransactionTemplate transactions;
@@ -100,8 +103,16 @@ public class ApprovalService {
     }
 
     public ApprovalView createBound(AuthenticatedUser user, UUID contractId, UUID fileId, UUID versionId) {
+        return createBound(user, contractId, fileId, versionId, SINGLE);
+    }
+
+    public ApprovalView createBound(
+            AuthenticatedUser user, UUID contractId, UUID fileId, UUID versionId, String reviewMode) {
         if (contractId == null || fileId == null || versionId == null) {
             throw new ApprovalException(HttpStatus.BAD_REQUEST, "合同文件版本不能为空");
+        }
+        if (!SINGLE.equals(reviewMode) && !MULTI_AGENT.equals(reviewMode)) {
+            throw new ApprovalException(HttpStatus.BAD_REQUEST, "请求参数不合法");
         }
         return inTenant(user, () -> {
             require(user, SUBMIT);
@@ -134,7 +145,7 @@ public class ApprovalService {
             if (!store.transitionContract(contractId, status, "pending_review", user.userId())) {
                 throw new ApprovalException(HttpStatus.CONFLICT, "合同状态已变化");
             }
-            audit(task.id(), user.userId(), "approval.create", detail(task, null));
+            audit(task.id(), user.userId(), "approval.create", detail(task, null, reviewMode));
             return store.find(task.id()).orElseThrow().view();
         });
     }
@@ -285,10 +296,32 @@ public class ApprovalService {
         }
         return transactions.execute(status -> {
             store.applyTenant(tenantId);
-            return store.find(approvalId)
-                    .map(ApprovalTask::internal)
+            ApprovalTask task = store.find(approvalId)
                     .orElseThrow(() -> new ApprovalException(HttpStatus.NOT_FOUND, "审批任务不存在"));
+            InternalApproval view = task.internal();
+            return multiAgent(task) ? view.withReviewMode(MULTI_AGENT) : view;
         });
+    }
+
+    public boolean isMultiAgent(AuthenticatedUser user, UUID approvalId) {
+        return Boolean.TRUE.equals(inTenant(user, () -> multiAgent(visible(user, approvalId))));
+    }
+
+    private boolean multiAgent(ApprovalTask task) {
+        if (task.fileId() == null) {
+            return false;
+        }
+        for (AuditView entry : store.audits(task.id())) {
+            if (!"approval.create".equals(entry.action()) || entry.detail() == null) {
+                continue;
+            }
+            try {
+                return MULTI_AGENT.equals(json.readTree(entry.detail()).path("reviewMode").asText());
+            } catch (JsonProcessingException exception) {
+                throw new ApprovalException(HttpStatus.INTERNAL_SERVER_ERROR, "审批审计读取失败");
+            }
+        }
+        return false;
     }
 
     private ApprovalView decide(AuthenticatedUser user, UUID approvalId, int version, String target, String action, String reason) {
@@ -342,6 +375,10 @@ public class ApprovalService {
     }
 
     private String detail(ApprovalTask task, String reason) {
+        return detail(task, reason, SINGLE);
+    }
+
+    private String detail(ApprovalTask task, String reason, String reviewMode) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("contractId", task.contractId().toString());
         body.put("version", task.version());
@@ -353,6 +390,9 @@ public class ApprovalService {
         }
         if (reason != null) {
             body.put("reason", reason);
+        }
+        if (MULTI_AGENT.equals(reviewMode)) {
+            body.put("reviewMode", MULTI_AGENT);
         }
         try {
             return json.writeValueAsString(body);

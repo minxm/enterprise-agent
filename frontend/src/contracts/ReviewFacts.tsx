@@ -1,5 +1,7 @@
 import { Alert, Descriptions, Typography } from 'antd';
 import { approvalStatusLabel, type ModelRisk, type StoredReview } from '../approval/catalog';
+import { AGENT_LABELS, collaborationNote, label } from '../approval/collaboration';
+import CollaborationFacts from './CollaborationFacts';
 import { findingCategory, reviewMatchesSelection, reviewResultNote } from './review';
 
 const RISK_LEVELS: Record<ModelRisk['riskLevel'], string> = {
@@ -26,7 +28,11 @@ export default function ReviewFacts({
         <Alert
           type={review.method === 'keyword_fallback' || review.method === 'model_structured_partial' ? 'warning' : 'info'}
           showIcon
-          message={reviewResultNote(review.method, review.modelReviewStatus, review.modelBatchSummary)}
+          message={
+            review.collaboration
+              ? collaborationNote(review.collaboration)
+              : reviewResultNote(review.method, review.modelReviewStatus, review.modelBatchSummary)
+          }
           style={{ marginBottom: 12 }}
           data-testid="review-method"
         />
@@ -35,6 +41,7 @@ export default function ReviewFacts({
       {review && !matched ? (
         <Alert type="warning" showIcon message="审查结果与当前合同文件或版本不一致，不展示摘录。" />
       ) : null}
+      {review?.collaboration && matched ? <CollaborationFacts info={review.collaboration} risks={review.risks} /> : null}
       {review && matched ? (
         <Descriptions column={1} bordered size="small">
           <Descriptions.Item label="合同标识">{review.contractId}</Descriptions.Item>
@@ -45,7 +52,10 @@ export default function ReviewFacts({
             {review.findings.map((item) => item.message).join('；') || '—'}
           </Descriptions.Item>
           <Descriptions.Item label="风险类别">
-            {review.findings.map((item) => findingCategory(item.code)).join('、') || '—'}
+            {(review.collaboration
+              ? [...new Set(review.findings.map((item) => findingCategory(item.code)))]
+              : review.findings.map((item) => findingCategory(item.code))
+            ).join('、') || '—'}
           </Descriptions.Item>
           {review.method === 'model_structured' || review.method === 'model_structured_partial' ? (
         <>
@@ -53,7 +63,7 @@ export default function ReviewFacts({
             {riskSummary(review.risks)}
           </Descriptions.Item>
           {review.modelBatchSummary ? (
-            <Descriptions.Item label="模型批次">
+            <Descriptions.Item label={review.collaboration ? '协作子任务' : '模型批次'}>
               总计 {review.modelBatchSummary.total} 批，成功 {review.modelBatchSummary.succeeded} 批，失败 {review.modelBatchSummary.failed} 批
             </Descriptions.Item>
           ) : null}
@@ -63,6 +73,15 @@ export default function ReviewFacts({
             ) : (
               review.risks.map((risk) => (
                 <div key={`${risk.chunkIndex}-${risk.originalText}`} data-testid="model-risk" style={{ marginBottom: 12 }}>
+                  {review.collaboration && risk.riskId ? (
+                    <>
+                      <Typography.Text strong>
+                        {risk.riskId} · 来源：{(risk.sources ?? []).map((item) => `${label(AGENT_LABELS, item)} Agent`).join('、') || '—'}
+                        {risk.clauseId ? ` · 关联条款 ${risk.clauseId}` : ''}
+                      </Typography.Text>
+                      <br />
+                    </>
+                  ) : null}
                   <Typography.Text>风险等级：{RISK_LEVELS[risk.riskLevel]}</Typography.Text>
                   <br />
                   <Typography.Text>风险类别：{risk.riskCategory}</Typography.Text>

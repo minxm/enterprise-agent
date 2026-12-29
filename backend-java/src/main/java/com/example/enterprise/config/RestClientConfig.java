@@ -31,6 +31,15 @@ public class RestClientConfig {
         return create(properties.getBaseUrl(), properties.getConnectTimeout(), properties.getStreamReadTimeout());
     }
 
+    @Bean
+    RestClient agentMultiReviewRestClient(AgentServiceProperties properties) {
+        Duration wait = properties.getMultiAgentReadTimeout();
+        if (wait.compareTo(properties.getStreamReadTimeout()) < 0) {
+            wait = properties.getStreamReadTimeout();
+        }
+        return create(properties.getBaseUrl(), properties.getConnectTimeout(), wait);
+    }
+
     /**
      * HttpURLConnection 的读超时作用在套接字读取上，响应头或响应体停住都会按时失败。
      */

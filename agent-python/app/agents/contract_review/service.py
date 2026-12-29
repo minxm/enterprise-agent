@@ -7,6 +7,7 @@ approved flag a caller might try to send.
 
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
 from collections.abc import Iterator
@@ -17,10 +18,15 @@ from uuid import UUID
 from langgraph.types import Command
 
 from app.agents.contract_review.builder import build_contract_review_graph
+from app.agents.contract_review.memory_recall import bind_review_memories, reset_review_memories
 from app.agents.contract_review.model_review import bind_model_run, reset_model_run
+from app.agents.contract_review.multi_agent import bind_collaboration, reset_collaboration
 from app.agents.contract_review.snapshot import bind_snapshot, reset_snapshot
 from app.agents.contract_review.text import ContractTextReader, bind_reader, reset_reader
 from app.core.config import settings
+from app.core.request_context import current_request_id
+from app.memory.context import MemoryAccessContext
+from app.memory.errors import MemoryAccessError, MemoryForbidden
 from app.persistence.db_budget import (
     current_request_budget,
     forget_budget,
@@ -34,6 +40,8 @@ from app.persistence.fence_context import (
     tenant_scope,
     unregister_execution,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ReviewFlowError(Exception):
@@ -59,7 +67,16 @@ class ContractReviewService:
         chat: object | None = None,
         model_enabled: bool = False,
         batch_chars: int | None = None,
+        retriever: object | None = None,
+        multi_agent_budget_seconds: float | None = None,
+        memory: object | None = None,
+        memory_authorization_mode: str = "legacy",
     ) -> None:
+        self._retriever = retriever
+        self._multi_budget = float(
+            settings.contract_review_multi_agent_budget_seconds
+            if multi_agent_budget_seconds is None else multi_agent_budget_seconds
+        )
         self._directory = directory
         self._reader = reader
         self._fences = fences
@@ -72,13 +89,24 @@ class ContractReviewService:
         self._graph = build_contract_review_graph(checkpointer)
         self._guard = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
+        self._memory = memory
+        self._memory_authorization_mode = (
+            memory_authorization_mode if memory_authorization_mode in {"legacy", "grant"} else "legacy"
+        )
 
     def close(self) -> None:
         close = getattr(self._directory, "close", None)
         if callable(close):
             close()
 
-    def stream_start(self, approval_id: str, ticket: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    def stream_start(
+        self,
+        approval_id: str,
+        ticket: str,
+        *,
+        allow_tenant_read: bool = False,
+        recall_grant: dict[str, Any] | None = None,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
         task = self._load(approval_id, ticket)
         if task["status"] != "pending":
             raise ReviewFlowError(409, "审批任务不在待处理状态")
@@ -99,12 +127,18 @@ class ContractReviewService:
             token = bind_snapshot(task)
             reader_token = bind_reader(self._reader)
             mode_token = self._bind_model()
+            collaboration_token = bind_collaboration(self._retriever, self._multi_budget)
+            memory_token = bind_review_memories(
+                self._recall_review(task, allow_tenant_read is True, recall_grant)
+            )
             try:
                 with self._write(task, checkpoint_thread) as config:
                     self._graph.invoke(_initial(task), config)
                 with self._read(task, checkpoint_thread) as config:
                     saved = self._graph.get_state(config)
             finally:
+                reset_review_memories(memory_token)
+                reset_collaboration(collaboration_token)
                 reset_model_run(mode_token)
                 reset_reader(reader_token)
                 reset_snapshot(token)
@@ -133,11 +167,13 @@ class ContractReviewService:
             token = bind_snapshot(task)
             reader_token = bind_reader(self._reader)
             mode_token = self._bind_model()
+            memory_token = bind_review_memories(())
             try:
                 with self._write(task, checkpoint_thread) as config:
                     # The resume value is only a wake-up. The node reads Java's record.
                     result = self._graph.invoke(Command(resume={"source": "approval_task"}), config)
             finally:
+                reset_review_memories(memory_token)
                 reset_model_run(mode_token)
                 reset_reader(reader_token)
                 reset_snapshot(token)
@@ -160,7 +196,73 @@ class ContractReviewService:
             value = task.get(key)
             if value is not None and (not isinstance(value, str) or not value):
                 raise ReviewFlowError(502, "审批任务读取失败")
+        if task.get("review_mode") not in (None, "single", "multi_agent"):
+            raise ReviewFlowError(502, "审批任务读取失败")
         return task
+
+    def _recall_review(
+        self,
+        task: dict[str, Any],
+        allow_tenant_read: bool,
+        recall_grant: dict[str, Any] | None,
+    ) -> tuple[str, ...]:
+        """Recall confirmed memories for this start. Failures skip memory and continue."""
+        if self._memory is None:
+            return ()
+        try:
+            tenant = UUID(str(task["tenant_id"]))
+            actor = UUID(str(task["requested_by"]))
+        except (KeyError, ValueError, TypeError):
+            return ()
+        if self._memory_authorization_mode == "grant":
+            grant = recall_grant if isinstance(recall_grant, dict) else None
+            expected_action = "memory_list_visible" if allow_tenant_read else "memory_list_user"
+            expected_scope = None if allow_tenant_read else "user"
+            if (
+                grant is None
+                or grant.get("action") != expected_action
+                or grant.get("scope") != expected_scope
+                or grant.get("grant_id") is None
+                or not grant.get("caller_proof")
+            ):
+                logger.info("memory recall skipped count=0")
+                return ()
+            try:
+                access = MemoryAccessContext.for_trusted_caller(
+                    tenant_id=tenant,
+                    actor_id=actor,
+                    allow_tenant_read=allow_tenant_read,
+                    allow_tenant_write=False,
+                    request_id=grant.get("request_id") if isinstance(grant.get("request_id"), str) else current_request_id(),
+                    grant_id=grant.get("grant_id"),
+                    caller_proof=grant.get("caller_proof"),
+                    action=grant.get("action"),
+                    scope=grant.get("scope"),
+                )
+                snippets = self._memory.recall(access)  # type: ignore[attr-defined]
+            except (MemoryForbidden, MemoryAccessError, Exception) as exc:
+                logger.warning("memory recall skipped error=%s", exc.__class__.__name__)
+                return ()
+        else:
+            try:
+                access = MemoryAccessContext.for_trusted_caller(
+                    tenant_id=tenant,
+                    actor_id=actor,
+                    allow_tenant_read=allow_tenant_read,
+                    allow_tenant_write=False,
+                    request_id=current_request_id(),
+                )
+                snippets = self._memory.recall(access)  # type: ignore[attr-defined]
+            except Exception as exc:
+                logger.warning("memory recall skipped error=%s", exc.__class__.__name__)
+                return ()
+        lines: list[str] = []
+        for item in snippets or ():
+            content = getattr(item, "content", None)
+            if type(content) is str and content.strip():
+                lines.append(content.strip())
+        logger.info("memory recall ready count=%s", len(lines))
+        return tuple(lines)
 
     def _bind_model(self):
         mode = "model" if self._model_enabled else "keyword"

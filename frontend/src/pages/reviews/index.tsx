@@ -14,6 +14,7 @@ import {
 import type { SseFrame } from '../../api/sse';
 import { startContractReview, streamApprovalRun } from '../../api/reviews';
 import { canDecide, storedReview, type ApprovalView } from '../../approval/catalog';
+import type { ReviewMode } from '../../approval/collaboration';
 import ReviewFacts from '../../contracts/ReviewFacts';
 import { contractErrorText, contractStatusLabel, createSubmitLock } from '../../contracts/upload';
 import { contractDetailPath } from '../../contracts/knowledge';
@@ -49,6 +50,7 @@ export default function ReviewsPage() {
   const [events, setEvents] = useState<ShownEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
+  const [runningMulti, setRunningMulti] = useState(false);
   const [pageError, setPageError] = useState<string>();
   const [listError, setListError] = useState<string>();
   const [streamNote, setStreamNote] = useState<string>();
@@ -202,19 +204,20 @@ export default function ReviewsPage() {
     setKnowledgeStatus(undefined);
   };
 
-  const start = async () => {
+  const start = async (mode?: ReviewMode) => {
     if (!selected || !gate.allowed || !lock.current.tryAcquire()) {
       return;
     }
     runningRef.current = true;
     setRunning(true);
+    setRunningMulti(mode === 'multi_agent');
     setPageError(undefined);
     setStreamNote(undefined);
     setEvents([]);
     const controller = new AbortController();
     let createdId = '';
     try {
-      const created = await startContractReview(contractId, selected.versionId);
+      const created = await startContractReview(contractId, selected.versionId, mode);
       createdId = created.approvalId;
       setApproval(created);
       const next = new URLSearchParams(searchParams);
@@ -359,7 +362,14 @@ export default function ReviewsPage() {
                 ) : null}
                 <Space wrap>
                   <Button data-testid="start-review" type="primary" disabled={!gate.allowed || running} onClick={() => void start()}>
-                    {running ? '正在处理' : '发起审查'}
+                    {running && !runningMulti ? '正在处理' : '发起审查'}
+                  </Button>
+                  <Button
+                    data-testid="start-multi-agent-review"
+                    disabled={!gate.allowed || running}
+                    onClick={() => void start('multi_agent')}
+                  >
+                    {running && runningMulti ? '协同审查中' : '多 Agent 协同审查'}
                   </Button>
                   {contract ? (
                     <Button onClick={() => navigate(contractDetailPath(contract.id))} disabled={running}>
@@ -367,6 +377,11 @@ export default function ReviewsPage() {
                     </Button>
                   ) : null}
                 </Space>
+                {gate.allowed || (running && runningMulti) ? (
+                  <Typography.Text type="secondary">
+                    多 Agent 协同审查由协调 Agent 调度条款分析、风险识别和合规检查，通常需要更长时间（最长约 2 分钟），结果同样进入人工审批。
+                  </Typography.Text>
+                ) : null}
               </Space>
             )}
           </div>

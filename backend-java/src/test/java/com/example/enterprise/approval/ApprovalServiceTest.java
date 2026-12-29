@@ -114,6 +114,47 @@ class ApprovalServiceTest {
     }
 
     @Test
+    void multiAgentModeIsFixedAtCreationAndStaysInsideTheTenant() throws Exception {
+        MemoryStore store = memory();
+        ApprovalService service = service(store);
+        UUID fileId = UUID.randomUUID();
+        UUID versionId = UUID.randomUUID();
+        AuthenticatedUser owner = user(submitter, tenant);
+        assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApprovalException.class,
+                () -> service.createBound(owner, contract, fileId, versionId, "swarm")).status());
+        assertEquals(HttpStatus.FORBIDDEN, assertThrows(ApprovalException.class,
+                () -> service.createBound(user(stranger, tenant), contract, fileId, versionId, "multi_agent")).status());
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApprovalException.class,
+                () -> service.createBound(user(submitter, otherTenant), contract, fileId, versionId, "multi_agent")).status());
+
+        UUID id = service.createBound(owner, contract, fileId, versionId, "multi_agent").approvalId();
+        assertTrue(service.audits(owner, id).get(0).detail().contains("\"reviewMode\":\"multi_agent\""));
+        assertTrue(service.isMultiAgent(owner, id));
+        assertEquals("multi_agent", service.internal(tenant, id).reviewMode());
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApprovalException.class,
+                () -> service.internal(otherTenant, id)).status());
+        assertEquals(HttpStatus.NOT_FOUND, assertThrows(ApprovalException.class,
+                () -> service.isMultiAgent(user(submitter, otherTenant), id)).status());
+
+        String review = "{\"source\":\"ingested_document\",\"contractId\":\"" + contract + "\",\"fileId\":\"" + fileId
+                + "\",\"versionId\":\"" + versionId + "\",\"collaboration\":{\"mode\":\"multi_agent\",\"status\":\"partial\"}}";
+        service.recordReviewEvent(owner, id, "event: review_ready\ndata: " + review + "\n\n");
+        service.recordReviewEvent(owner, id, "event: review_ready\ndata: " + review.replace("partial", "complete") + "\n\n");
+        assertEquals("approved", service.approve(user(approver, tenant), id, 0, null).status());
+        assertEquals(review, service.get(owner, id).reviewResult());
+
+        UUID second = UUID.randomUUID();
+        store.contracts.put(second, "draft");
+        store.contractTenants.put(second, tenant);
+        UUID legacy = service.createBound(owner, second, fileId, versionId).approvalId();
+        assertEquals(false, service.isMultiAgent(owner, legacy));
+        assertEquals(false, store.audits(legacy).get(0).detail().contains("reviewMode"));
+        assertEquals(null, service.internal(tenant, legacy).reviewMode());
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        assertEquals(false, mapper.writeValueAsString(service.internal(tenant, legacy)).contains("reviewMode"));
+    }
+
+    @Test
     void agentExecutionMarkersAreSavedPerApprovalAndDoNotChangeApprovalStatus() {
         MemoryStore store = memory();
         ApprovalService service = service(store);

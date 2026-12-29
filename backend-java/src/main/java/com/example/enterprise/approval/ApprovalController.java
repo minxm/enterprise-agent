@@ -214,6 +214,9 @@ public class ApprovalController {
         try {
             AuthenticatedUser user = currentUser();
             if ("start".equals(action)) {
+                if (view.fileId() != null && approvals.isMultiAgent(user, view.approvalId())) {
+                    return notifier.startMultiAgent(user.tenantId(), view.requestedBy(), view.approvalId());
+                }
                 return notifier.start(user.tenantId(), view.requestedBy(), view.approvalId());
             }
             return notifier.resume(user.tenantId(), view.requestedBy(), view.approvalId());

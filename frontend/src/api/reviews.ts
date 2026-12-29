@@ -1,4 +1,5 @@
 import type { ApprovalView } from '../approval/catalog';
+import type { ReviewMode } from '../approval/collaboration';
 import { reviewStartBody } from '../contracts/review';
 import type { ApiResponse } from '../types/api';
 import { APPROVALS_PATH } from './approvals';
@@ -11,8 +12,8 @@ export function contractReviewPath(contractId: string): string {
   return `${CONTRACTS_PATH}/${contractId}/reviews`;
 }
 
-export async function startContractReview(contractId: string, versionId: string): Promise<ApprovalView> {
-  const response = await request.post<ApiResponse<ApprovalView>>(contractReviewPath(contractId), reviewStartBody(versionId));
+export async function startContractReview(contractId: string, versionId: string, mode?: ReviewMode): Promise<ApprovalView> {
+  const response = await request.post<ApiResponse<ApprovalView>>(contractReviewPath(contractId), reviewStartBody(versionId, mode));
   return requireApproval(response.data, '没有返回审批任务');
 }
 

@@ -1,4 +1,5 @@
 import { RequestError } from '../api/request';
+import { readCollaboration, texts, type Collaboration } from './collaboration';
 
 export const APPROVAL_STATUSES = ['pending', 'approved', 'rejected', 'cancelled'] as const;
 export const APPROVAL_REASON_LIMIT = 1000;
@@ -92,6 +93,9 @@ export interface ModelRisk {
   recommendation: string;
   confidence: number;
   evidenceStatus: 'verified_contract_text';
+  riskId?: string;
+  sources?: string[];
+  clauseId?: string;
 }
 
 export type ReviewMethod = 'model_structured' | 'model_structured_partial' | 'keyword_fallback';
@@ -132,6 +136,7 @@ export interface StoredReview {
   findings: ReviewFinding[];
   excerpts: ReviewExcerpt[];
   risks: ModelRisk[];
+  collaboration?: Collaboration;
 }
 
 export function approvalPageGate(token: string | undefined): 'login' | 'ready' {
@@ -232,6 +237,7 @@ export function storedReview(reviewResult: string | null | undefined): StoredRev
       findings?: ReviewFinding[];
       excerpts?: { chunkIndex?: unknown; text?: unknown }[];
       risks?: unknown[];
+      collaboration?: unknown;
     };
     if (parsed.source !== 'ingested_document') {
       return null;
@@ -258,7 +264,9 @@ export function storedReview(reviewResult: string | null | undefined): StoredRev
         ? parsed.modelReviewStatus
         : undefined;
     const batchSummary = readModelBatchSummary(parsed.modelBatchSummary);
+    const collaboration = readCollaboration(parsed.collaboration, modelReviewStatus);
     return {
+      ...(collaboration ? { collaboration } : {}),
       contractId: parsed.contractId,
       fileId: parsed.fileId,
       versionId: parsed.versionId,
@@ -490,6 +498,13 @@ function verifiedRisks(value: unknown[] | undefined, contractId: string, fileId:
         recommendation: typeof risk.recommendation === 'string' ? risk.recommendation : '',
         confidence: risk.confidence,
         evidenceStatus: 'verified_contract_text',
+        ...(typeof risk.risk_id === 'string'
+          ? {
+              riskId: risk.risk_id,
+              sources: texts(risk.sources),
+              clauseId: typeof risk.clause_id === 'string' ? risk.clause_id : undefined,
+            }
+          : {}),
       },
     ];
   });

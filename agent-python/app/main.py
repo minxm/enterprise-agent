@@ -76,6 +76,13 @@ async def lifespan(_app: FastAPI):
             _app.state.memory_grants = memory_grants
         if memory_pool is not None and memory_pool is not pool:
             _app.state.memory = MemoryService(memory_pool, authorization_mode=current.memory_authorization_mode)
+            try:
+                from app.models.chat import ChatClient
+
+                _app.state.memory_chat = ChatClient.from_settings(current)
+            except Exception as exc:
+                _app.state.memory_chat = None
+                logger.warning("记忆提取模型未装配 error=%s", exc.__class__.__name__)
         elif memory_pool is None or memory_pool is pool:
             logger.error("Memory 连接池未独立打开，拒绝装配 Memory API")
         redis = None if infra.redis is None or not infra.redis.opened else infra.redis.client
@@ -137,6 +144,7 @@ async def lifespan(_app: FastAPI):
             _app.state.memory_grants = None
         _app.state.knowledge_ingestion = None
         _app.state.memory = None
+        _app.state.memory_chat = None
         if pending_workers:
             logger.error("连接池未关闭，工作线程可能仍持有连接 count=%s", pending_workers)
         else:
@@ -195,6 +203,17 @@ def _attach_contract_review(_app: FastAPI, current, saver: object) -> None:
                 chat = ChatClient.from_settings(current)
             except Exception as exc:
                 logger.warning("合同审查模型未装配 error=%s", exc.__class__.__name__)
+        retriever = None
+        if chat is not None and pool is not None:
+            try:
+                from app.knowledge.embeddings import EmbeddingClient
+                from app.knowledge.hybrid import HybridRetriever
+                from app.knowledge.keyword_retrieval import KeywordRetriever
+                from app.knowledge.retrieval import VectorRetriever
+
+                retriever = HybridRetriever(VectorRetriever(pool, EmbeddingClient.from_settings(current)), KeywordRetriever(pool))
+            except Exception as exc:
+                logger.warning("多 Agent 合同审查检索未装配 error=%s", exc.__class__.__name__)
         _app.state.contract_review = ContractReviewService(
             client,
             saver,
@@ -202,6 +221,10 @@ def _attach_contract_review(_app: FastAPI, current, saver: object) -> None:
             fences,
             chat=chat,
             model_enabled=current.contract_review_model_enabled,
+            retriever=retriever,
+            multi_agent_budget_seconds=current.contract_review_multi_agent_budget_seconds,
+            memory=getattr(_app.state, "memory", None),
+            memory_authorization_mode=current.memory_authorization_mode,
         )
     except Exception as exc:
         logger.warning("合同审批运行时未装配 error=%s", exc.__class__.__name__)

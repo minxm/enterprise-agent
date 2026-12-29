@@ -1,4 +1,5 @@
 import type { ModelBatchSummary, ModelReviewStatus, ReviewMethod, StoredReview } from '../approval/catalog';
+import type { ReviewMode } from '../approval/collaboration';
 
 export const REVIEW_RESULT_NOTE =
   '审查结论来自该文件已入库文本的关键词提取，不是模型生成的法律意见。摘录必须和下面的合同、文件、版本一致。';
@@ -58,6 +59,8 @@ const FINDING_LABELS: Record<string, string> = {
   payment_term: '付款',
   confidentiality: '保密',
   model_risk: '模型风险',
+  multi_agent_summary: '协同结论',
+  compliance_gap: '条款缺失',
 };
 
 export function reviewEventLabel(event: string): string {
@@ -87,8 +90,8 @@ export function canCreateContractVersion(status: string): boolean {
   return status === 'draft' || status === 'rejected';
 }
 
-export function reviewStartBody(versionId: string): { versionId: string } {
-  return { versionId };
+export function reviewStartBody(versionId: string, mode?: ReviewMode): { versionId: string; reviewMode?: ReviewMode } {
+  return mode === 'multi_agent' ? { versionId, reviewMode: mode } : { versionId };
 }
 
 export function reviewWorkbenchPath(contractId: string, versionId?: string): string {

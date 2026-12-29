@@ -55,9 +55,25 @@ public class ContractReviewController {
         } catch (IllegalArgumentException exception) {
             throw new ApprovalException(HttpStatus.BAD_REQUEST, "请求参数不合法");
         }
+        String mode = reviewMode(body.get("reviewMode"));
         AuthenticatedUser user = currentUser();
         ContractVersionView version = contracts.getVersion(user, contractId, versionId);
+        if (ApprovalService.MULTI_AGENT.equals(mode)) {
+            return ApiResponse.success(
+                    approvals.createBound(user, contractId, version.fileId(), version.versionId(), mode));
+        }
         return ApiResponse.success(approvals.createBound(user, contractId, version.fileId(), version.versionId()));
+    }
+
+    private static String reviewMode(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return ApprovalService.SINGLE;
+        }
+        String mode = node.isTextual() ? node.asText() : "";
+        if (!ApprovalService.SINGLE.equals(mode) && !ApprovalService.MULTI_AGENT.equals(mode)) {
+            throw new ApprovalException(HttpStatus.BAD_REQUEST, "请求参数不合法");
+        }
+        return mode;
     }
 
     private static AuthenticatedUser currentUser() {

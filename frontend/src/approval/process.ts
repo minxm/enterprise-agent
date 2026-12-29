@@ -46,6 +46,9 @@ export function approvalProcessSteps(task: ApprovalView, audits: readonly Approv
     modelSummary = partial
       ? `模型审查部分完成，保存了 ${review.risks.length} 条通过原文核验的风险。`
       : `审查报告已保存，包含 ${review.risks.length} 条通过原文核验的模型风险。`;
+    if (review.collaboration) {
+      modelSummary = `多 Agent 协同${modelSummary}`;
+    }
     modelAt = eventAt('review_ready');
   } else if (executionState === 'failed') {
     modelState = 'failed';
@@ -62,6 +65,10 @@ export function approvalProcessSteps(task: ApprovalView, audits: readonly Approv
   if (review?.method === 'model_structured' || review?.method === 'model_structured_partial') {
     verificationState = 'complete';
     verificationSummary = `最终报告只包含通过对应文本分块核验的风险（${review.risks.length} 条）；拒绝数量没有随报告保存。`;
+    if (review.collaboration) {
+      const dropped = review.collaboration.agents.reduce((sum, agent) => sum + agent.rejectedItems, 0);
+      verificationSummary = `多 Agent 协同结果保留 ${review.risks.length} 条通过原文核验的风险；各 Agent 共舍弃 ${dropped} 条无效、无法核实或超出上限的输出。`;
+    }
   } else if (review?.method === 'keyword_fallback') {
     verificationState = 'not_applicable';
     verificationSummary = '本次采用关键词降级结果，没有模型结构化风险可展示。';

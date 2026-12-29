@@ -51,7 +51,13 @@ def draft_review(state: ContractReviewState) -> dict[str, object]:
         from app.agents.contract_review.service import ReviewFlowError
 
         raise ReviewFlowError(409, "合同原文未绑定")
-    if _model_mode():
+    if task.get("review_mode") == "multi_agent":
+        from app.agents.contract_review.model_review import current_batch_chars, current_chat
+        from app.agents.contract_review.multi_agent import review_with_agents
+
+        chat = current_chat() if _model_mode() else None
+        review = review_with_agents(task, reader, chat, current_batch_chars())
+    elif _model_mode():
         from app.agents.contract_review.model_review import (
             current_batch_chars,
             current_chat,

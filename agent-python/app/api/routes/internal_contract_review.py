@@ -29,6 +29,12 @@ class ReviewBody(BaseModel):
 
     approval_id: UUID = Field(alias="approvalId")
     actor_ticket: str = Field(alias="actorTicket")
+    allow_tenant_read: bool = Field(default=False, alias="allowTenantRead")
+    memory_grant_id: UUID | None = Field(default=None, alias="memoryGrantId")
+    memory_action: str | None = Field(default=None, alias="memoryAction")
+    memory_scope: str | None = Field(default=None, alias="memoryScope")
+    caller_proof: str | None = Field(default=None, alias="callerProof")
+    request_id: str | None = Field(default=None, alias="requestId")
 
     @classmethod
     def _check_ticket(cls, value: str) -> str:
@@ -67,7 +73,21 @@ def get_contract_review(request: Request) -> ContractReviewService:
 @router.post("/contract-reviews/start", dependencies=[Depends(require_gateway)])
 def start_contract_review(body: ReviewBody, service: ContractReviewService = Depends(get_contract_review)):
     ticket = _parse_ticket(body)
-    return _stream(service.stream_start(str(body.approval_id), ticket))
+    recall_grant = None
+    if body.memory_grant_id is not None or body.caller_proof or body.memory_action or body.request_id:
+        recall_grant = {
+            "grant_id": body.memory_grant_id,
+            "action": body.memory_action,
+            "scope": body.memory_scope,
+            "caller_proof": body.caller_proof,
+            "request_id": body.request_id,
+        }
+    return _stream(service.stream_start(
+        str(body.approval_id),
+        ticket,
+        allow_tenant_read=body.allow_tenant_read is True,
+        recall_grant=recall_grant,
+    ))
 
 
 @router.post("/contract-reviews/resume", dependencies=[Depends(require_gateway)])

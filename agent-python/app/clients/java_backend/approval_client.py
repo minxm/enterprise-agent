@@ -19,6 +19,7 @@ _FIELDS = {
     "requestedBy": "requested_by",
     "fileId": "file_id",
     "versionId": "version_id",
+    "reviewMode": "review_mode",
 }
 
 
