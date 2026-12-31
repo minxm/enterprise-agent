@@ -103,6 +103,28 @@ class StoredFileServiceTest {
         verify(repository, never()).listReady(any(), org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyInt());
     }
 
+    @Test
+    void policyFilesStayOffTheGenericContractFileApi() {
+        StoredFileService service = service(1024);
+        authenticate();
+        UUID fileId = UUID.randomUUID();
+        when(identity.hasPermission(any(), org.mockito.ArgumentMatchers.eq("contract:read"))).thenReturn(true);
+        when(repository.find(any(), any())).thenReturn(Optional.of(ready(fileId)));
+        when(repository.referencedByPolicy(any(), any())).thenReturn(true);
+
+        FileException hidden = assertThrows(FileException.class, () -> service.get(fileId));
+        FileException download = assertThrows(FileException.class, () -> service.open(fileId));
+        FileException removed = assertThrows(FileException.class, () -> service.delete(fileId));
+        assertEquals(HttpStatus.NOT_FOUND, hidden.status());
+        assertEquals(HttpStatus.NOT_FOUND, download.status());
+        assertEquals(HttpStatus.NOT_FOUND, removed.status());
+        verify(storage, never()).download(any(), any());
+        verify(storage, never()).delete(any(), any());
+
+        var pending = service.openPolicyFile(fileId);
+        assertEquals(fileId, pending.file().id());
+    }
+
     private StoredFileService service(long maxBytes) {
         StorageProperties properties = new StorageProperties();
         properties.setBucket("enterprise-agent");

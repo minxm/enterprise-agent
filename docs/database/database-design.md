@@ -75,7 +75,7 @@
 - 业务表都有 `tenant_id UUID NOT NULL`、`created_at`、`updated_at`。`audit_log` 与 `chat_message` 不更新，无 `updated_at`。
 - 时间使用 `timestamptz`。
 - 枚举用 `text` 加检查约束，不用数据库枚举类型，以便 Flyway 后续扩展取值。
-- 删除第一阶段采用状态位或业务状态，不做物理级联删除。条款库文件是否支持物理删除，待确认。
+- 删除第一阶段采用状态位或业务状态，不做物理级联删除。条款库 V1 不做物理删除：停用只把 `policy_document.status` 改为 `disabled`，保留行和 MinIO 对象，管理员仍可查看和下载。`business_app` 没有该表 DELETE 权限。
 
 ## 5. 核心业务实体
 
@@ -627,7 +627,7 @@ Java 的 Actor Ticket 使用同一个 Redis 实例，让多个 Java 进程共享
 | 自定义角色、部门、一名用户多个租户 | 第一阶段不做 |
 | 终态合同再次审核 | 第一阶段状态机不允许 |
 | 记忆按用户隔离或向量化 | 表结构只有租户级文本 |
-| 条款库物理删除 | 第一阶段可以只停用，待确认 |
+| 条款库物理删除 | V1 已确定不做。停用只把 `policy_document.status` 改为 `disabled`，保留行和 MinIO 对象。管理员仍可查看和下载。`business_app` 没有该表 DELETE 权限 |
 | 审计与运行记录保留期限 | 未定期清理 |
 | PostgreSQL 小版本与 pgvector 镜像 tag | 已使用 `pgvector/pgvector:0.8.7-pg16` |
 

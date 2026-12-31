@@ -12,6 +12,7 @@ const modules = [
   { name: '审批中心', status: '开发中' },
   { name: '知识与合同', status: '可用' },
   { name: '长期记忆', status: '可用' },
+  { name: '条款库', status: '可用' },
 ];
 
 type StatusTone = 'success' | 'error' | 'processing';

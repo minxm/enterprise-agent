@@ -58,11 +58,14 @@ public class StoredFileRepository {
 
     public List<FileView> listReady(UUID tenantId, int limit, int offset) {
         return jdbc.query("""
-                select id, tenant_id, filename, object_key, bucket_name, media_type,
-                       byte_size, extension, checksum_sha256, uploaded_by, status, created_at
-                from business.stored_file
-                where tenant_id = ? and status = 'ready'
-                order by created_at desc
+                select f.id, f.tenant_id, f.filename, f.object_key, f.bucket_name, f.media_type,
+                       f.byte_size, f.extension, f.checksum_sha256, f.uploaded_by, f.status, f.created_at
+                from business.stored_file f
+                where f.tenant_id = ? and f.status = 'ready'
+                  and not exists (
+                      select 1 from business.policy_document p
+                      where p.file_id = f.id and p.tenant_id = f.tenant_id)
+                order by f.created_at desc
                 limit ? offset ?
                 """, (rs, rowNum) -> toView(map(rs)), tenantId, limit, offset);
     }
@@ -70,10 +73,22 @@ public class StoredFileRepository {
     public long countReady(UUID tenantId) {
         Long count = jdbc.queryForObject("""
                 select count(*)
-                from business.stored_file
-                where tenant_id = ? and status = 'ready'
+                from business.stored_file f
+                where f.tenant_id = ? and f.status = 'ready'
+                  and not exists (
+                      select 1 from business.policy_document p
+                      where p.file_id = f.id and p.tenant_id = f.tenant_id)
                 """, Long.class, tenantId);
         return count == null ? 0 : count;
+    }
+
+    public boolean referencedByPolicy(UUID tenantId, UUID fileId) {
+        Boolean found = jdbc.queryForObject("""
+                select exists(
+                    select 1 from business.policy_document
+                    where tenant_id = ? and file_id = ?)
+                """, Boolean.class, tenantId, fileId);
+        return Boolean.TRUE.equals(found);
     }
 
     public boolean markDeleted(UUID tenantId, UUID id) {

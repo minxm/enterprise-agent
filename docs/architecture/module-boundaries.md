@@ -250,7 +250,7 @@ JWT 只含用户 ID 和租户 ID。权限每次从数据库加载。第一阶段
 | --- | --- | --- |
 | 通过或驳回合同 | `approval:decide` | 任务当前是 `pending`；合同当前是 `pending_approval` |
 | 撤回合同 | `contract:write` | 仅创建人或租户管理员；终态不可撤回 |
-| 删除条款库文件 | `policy:manage` | 第一阶段可以不做物理删除，待确认 |
+| 停用条款 | `policy:manage` | 只改状态，不删除行或 MinIO 对象。停用后管理员仍可查看和下载。没有物理删除接口 |
 | 修改用户角色 | `tenant:manage` | Agent 不能调用 |
 
 Agent 不能修改用户、角色、租户，不能删除文件，不能把合同写成 `approved` 或 `rejected`。

@@ -5,6 +5,7 @@ import {
   FileTextOutlined,
   ProfileOutlined,
   ReadOutlined,
+  SnippetsOutlined,
   TeamOutlined,
   UserAddOutlined,
 } from '@ant-design/icons';
@@ -13,6 +14,7 @@ import { useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { listInvitations } from '../api/invitations';
 import { listMembers } from '../api/members';
+import { listPolicies } from '../api/policies';
 import { logoutFromServer } from '../auth/logout';
 import { useAppStore } from '../stores/appStore';
 
@@ -29,10 +31,18 @@ const baseMenuItems = [
 
 const memberMenuItem = { key: '/members', icon: <TeamOutlined />, label: '成员管理' };
 const invitationMenuItem = { key: '/invitations', icon: <UserAddOutlined />, label: '员工邀请' };
+const policyMenuItem = { key: '/policies', icon: <SnippetsOutlined />, label: '条款库' };
 
-/** 没有 tenant:manage 时不放成员或邀请入口。页面和接口仍会拒绝直接访问。 */
-export function navigationItems(canManageInvitations: boolean, canManageMembers = false) {
+/** 没有对应管理权限时不放成员、邀请或条款库入口。页面和接口仍会拒绝直接访问。 */
+export function navigationItems(
+  canManageInvitations: boolean,
+  canManageMembers = false,
+  canManagePolicies = false,
+) {
   const items = [...baseMenuItems];
+  if (canManagePolicies) {
+    items.push(policyMenuItem);
+  }
   if (canManageMembers) {
     items.push(memberMenuItem);
   }
@@ -48,9 +58,10 @@ export default function MainLayout() {
   const [logoutPending, setLogoutPending] = useState(false);
   const [canManageInvitations, setCanManageInvitations] = useState(false);
   const [canManageMembers, setCanManageMembers] = useState(false);
+  const [canManagePolicies, setCanManagePolicies] = useState(false);
   const collapsed = useAppStore((state) => state.sidebarCollapsed);
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
-  const menuItems = navigationItems(canManageInvitations, canManageMembers);
+  const menuItems = navigationItems(canManageInvitations, canManageMembers, canManagePolicies);
   const selectedKey =
     menuItems.find((item) => location.pathname === item.key || location.pathname.startsWith(`${item.key}/`))?.key ??
     '';
@@ -84,6 +95,24 @@ export default function MainLayout() {
       .catch(() => {
         if (!cancelled) {
           setCanManageMembers(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listPolicies()
+      .then(() => {
+        if (!cancelled) {
+          setCanManagePolicies(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCanManagePolicies(false);
         }
       });
     return () => {

@@ -142,14 +142,15 @@ class Phase2InvitationPostgresIT {
     }
 
     @Test
-    void migrationHistoryIsV1ThroughV12() {
+    void migrationHistoryIsV1ThroughV14() {
         assertTrue(migrationsExecuted >= 0, "unexpected migration count");
         List<String> versions = jdbc.query(
                 "select version || ':' || success from business.flyway_schema_history order by installed_rank",
                 (rs, row) -> rs.getString(1));
         assertEquals(List.of(
                 "1:true", "2:true", "3:true", "4:true", "5:true",
-                "6:true", "7:true", "8:true", "9:true", "10:true", "11:true", "12:true"), versions);
+                "6:true", "7:true", "8:true", "9:true", "10:true", "11:true", "12:true", "13:true",
+                "14:true"), versions);
         Integer failed = jdbc.queryForObject(
                 "select count(*) from business.flyway_schema_history where not success", Integer.class);
         assertEquals(0, failed);
@@ -200,6 +201,12 @@ class Phase2InvitationPostgresIT {
         assertFalse(privilege("business.flyway_schema_history", "UPDATE"));
         assertFalse(privilege("business.flyway_schema_history", "DELETE"));
         assertFalse(privilege("business.flyway_schema_history", "TRUNCATE"));
+        assertTrue(privilege("business.policy_document", "SELECT"));
+        assertTrue(privilege("business.policy_document", "INSERT"));
+        assertTrue(privilege("business.policy_document", "UPDATE"));
+        assertFalse(privilege("business.policy_document", "DELETE"));
+        assertEquals("42501", sqlState(assertThrows(DataAccessException.class, () -> jdbc.update(
+                "delete from business.policy_document"))));
         Boolean schemaCreate = jdbc.queryForObject(
                 "select has_schema_privilege('business_app', 'business', 'CREATE')", Boolean.class);
         assertFalse(Boolean.TRUE.equals(schemaCreate));

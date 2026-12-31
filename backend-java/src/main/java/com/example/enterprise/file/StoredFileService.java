@@ -123,6 +123,17 @@ public class StoredFileService {
         return new PendingDownload(StoredFileRepository.toView(row), row.bucketName(), row.objectKey());
     }
 
+    @Transactional
+    public PendingDownload openPolicyFile(UUID fileId) {
+        UUID tenantId = openTenant();
+        StoredFileRow row = repository.find(tenantId, fileId)
+                .orElseThrow(() -> new FileException(HttpStatus.NOT_FOUND, "文件不存在"));
+        if (!"ready".equals(row.status()) || !repository.referencedByPolicy(tenantId, fileId)) {
+            throw new FileException(HttpStatus.NOT_FOUND, "文件不存在");
+        }
+        return new PendingDownload(StoredFileRepository.toView(row), row.bucketName(), row.objectKey());
+    }
+
     public void write(PendingDownload download, OutputStream output) {
         try (InputStream input = storage.download(download.bucket(), download.objectKey())) {
             input.transferTo(output);
@@ -140,6 +151,9 @@ public class StoredFileService {
         StoredFileRow row = repository.find(tenantId, fileId)
                 .orElseThrow(() -> new FileException(HttpStatus.NOT_FOUND, "文件不存在"));
         if (!"ready".equals(row.status()) && !"deleted".equals(row.status())) {
+            throw new FileException(HttpStatus.NOT_FOUND, "文件不存在");
+        }
+        if (repository.referencedByPolicy(tenantId, fileId)) {
             throw new FileException(HttpStatus.NOT_FOUND, "文件不存在");
         }
         requireContractRead();
@@ -171,7 +185,7 @@ public class StoredFileService {
         UUID tenantId = openTenant();
         StoredFileRow row = repository.find(tenantId, fileId)
                 .orElseThrow(() -> new FileException(HttpStatus.NOT_FOUND, "文件不存在"));
-        if (!"ready".equals(row.status())) {
+        if (!"ready".equals(row.status()) || repository.referencedByPolicy(tenantId, fileId)) {
             throw new FileException(HttpStatus.NOT_FOUND, "文件不存在");
         }
         return row;
